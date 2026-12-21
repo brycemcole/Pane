@@ -9,7 +9,7 @@ extension BrowserStore {
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            isLocked = false
+            showToast(error?.localizedDescription ?? "Set up Face ID or a device passcode in Settings to unlock Pane.")
             return
         }
         if (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Unlock Pane")) == true {

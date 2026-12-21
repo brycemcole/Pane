@@ -98,6 +98,8 @@ final class ChatGPTAccount: ObservableObject {
 
     func signOut() {
         sessionID = UUID()
+        refreshing?.cancel()
+        refreshing = nil
         credentials = nil
         models = []
         PaneDefaults.store.set(false, forKey: Self.enabledDefaultsKey)
@@ -115,10 +117,10 @@ final class ChatGPTAccount: ObservableObject {
         }()
         let savedClientID = defaults.string(forKey: Self.clientIDKey)
 
-        let verifier = Self.randomURLSafe(bytes: 48)
+        let verifier = try Self.randomURLSafe(bytes: 48)
         let challenge = Self.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-        let state = Self.randomURLSafe(bytes: 24)
-        let nonce = Self.randomURLSafe(bytes: 24)
+        let state = try Self.randomURLSafe(bytes: 24)
+        let nonce = try Self.randomURLSafe(bytes: 24)
 
         let redirector = ChatGPTLoopbackRedirector(callbackScheme: Self.callbackScheme)
         let port = try await redirector.start()
@@ -163,7 +165,9 @@ final class ChatGPTAccount: ObservableObject {
         guard token.scopes.contains(Self.requiredScope) else { throw ChatGPTAccountError.missingScope }
         defaults.set(clientID, forKey: Self.clientIDKey)
         let claims = Self.claims(fromJWT: token.idToken)
-        if let tokenNonce = claims["nonce"] as? String, tokenNonce != nonce { throw ChatGPTAccountError.stateMismatch }
+        if token.idToken != nil {
+            guard (claims["nonce"] as? String) == nonce else { throw ChatGPTAccountError.stateMismatch }
+        }
         let creds = ChatGPTCredentials(
             clientID: clientID,
             accessToken: token.accessToken,
@@ -190,7 +194,7 @@ final class ChatGPTAccount: ObservableObject {
                 }
             }
             session.presentationContextProvider = anchor
-            session.prefersEphemeralWebBrowserSession = false
+            session.prefersEphemeralWebBrowserSession = true
             webSession = session
             let started = session.start()
             if !started, done.setOnce() {
@@ -206,21 +210,24 @@ final class ChatGPTAccount: ObservableObject {
     private var refreshing: Task<String, Error>?
 
     func validAccessToken() async throws -> String {
-        if let refreshing {
-            return try await withTaskCancellationHandler {
-                try await refreshing.value
-            } onCancel: {
-                refreshing.cancel()
+        try Task.checkCancellation()
+        let task: Task<String, Error>
+        if let existing = refreshing {
+            task = existing
+        } else {
+            // Do not tie the refresh network call to a single caller's cancellation:
+            // OpenAI rotates refresh tokens, so cancelling mid-flight can drop the replacement token.
+            let created = Task { [weak self] () throws -> String in
+                guard let self else { throw ChatGPTAccountError.notSignedIn }
+                defer { self.refreshing = nil }
+                return try await self.refreshIfNeeded()
             }
+            refreshing = created
+            task = created
         }
-        let task = Task { try await refreshIfNeeded() }
-        refreshing = task
-        defer { refreshing = nil }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        let token = try await task.value
+        try Task.checkCancellation()
+        return token
     }
 
     private func refreshIfNeeded() async throws -> String {
@@ -268,7 +275,7 @@ final class ChatGPTAccount: ObservableObject {
             .map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }
             .joined(separator: "&")
             .data(using: .utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ProfileStorage.anonymousNetwork.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             throw ChatGPTAccountError.http(status, String(decoding: data.prefix(300), as: UTF8.self))
@@ -300,7 +307,7 @@ final class ChatGPTAccount: ObservableObject {
             var request = URLRequest(url: URL(string: "\(Self.apiBase)/models")!)
             request.timeoutInterval = 20
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ProfileStorage.anonymousNetwork.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else {
                 throw ChatGPTAccountError.http(status, String(decoding: data.prefix(300), as: UTF8.self))
@@ -361,9 +368,10 @@ final class ChatGPTAccount: ObservableObject {
 
     // MARK: Helpers
 
-    private nonisolated static func randomURLSafe(bytes: Int) -> String {
+    private nonisolated static func randomURLSafe(bytes: Int) throws -> String {
         var data = Data(count: bytes)
-        _ = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, bytes, $0.baseAddress!) }
+        let status = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, bytes, $0.baseAddress!) }
+        guard status == errSecSuccess else { throw ChatGPTAccountError.malformed("random") }
         return base64URL(data)
     }
 
@@ -423,12 +431,13 @@ final class ChatGPTLoopbackRedirector: @unchecked Sendable {
 
     private nonisolated func handle(_ connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [callbackScheme] data, _, _, _ in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [callbackScheme] data, _, _, _ in
             let request = String(decoding: data ?? Data(), as: UTF8.self)
-            let firstLine = request.components(separatedBy: "\r\n").first ?? ""
+            let firstLine = request.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init) ?? ""
             let parts = firstLine.split(separator: " ")
             let target = parts.count >= 2 ? String(parts[1]) : ""
-            guard target.hasPrefix("/auth/callback") else {
+            let validPath = target == "/auth/callback" || target.hasPrefix("/auth/callback?")
+            guard validPath, !target.contains(where: { $0 == "\r" || $0 == "\n" }) else {
                 let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 connection.send(content: notFound.data(using: .utf8), completion: .contentProcessed { _ in connection.cancel() })
                 return
@@ -436,6 +445,11 @@ final class ChatGPTLoopbackRedirector: @unchecked Sendable {
             var query = ""
             if let q = target.firstIndex(of: "?") {
                 query = String(target[target.index(after: q)...])
+            }
+            guard !query.contains(where: { $0.asciiValue.map { $0 < 0x20 || $0 == 0x7F } ?? false }) else {
+                let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                connection.send(content: bad.data(using: .utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
             }
             let response = "HTTP/1.1 302 Found\r\nLocation: \(callbackScheme)://callback?\(query)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in
@@ -462,8 +476,10 @@ final class ChatGPTPresentationAnchor: NSObject, ASWebAuthenticationPresentation
         if let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.flatMap(\.windows).first {
             return window
         }
-        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes[0]
-        return ASPresentationAnchor(windowScene: scene)
+        if let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+            return ASPresentationAnchor(windowScene: scene)
+        }
+        return ASPresentationAnchor()
     }
 }
 

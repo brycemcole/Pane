@@ -222,6 +222,7 @@ final class PageTranslationCache {
 
     private func finishLoad(_ loaded: StoredTranslationCache?, expectedGeneration: Int) {
         guard generation == expectedGeneration else { return }
+        let hadInMemoryWrites = !phrases.isEmpty || !feed.isEmpty || !siteLanguages.isEmpty || !sitePhrases.isEmpty
         if let loaded {
             var mergedPhrases = loaded.phrases
             for (pair, table) in phrases {
@@ -260,6 +261,7 @@ final class PageTranslationCache {
             hostOrder = Array(mergedOrder.prefix(Self.maxHosts))
         }
         isLoaded = true
+        if hadInMemoryWrites { markDirty() }
         let waiters = loadWaiters
         loadWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
@@ -372,7 +374,7 @@ final class PageTranslationCache {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         let directory = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        safeWrite(data, to: url)
     }
 }
 
@@ -495,10 +497,9 @@ struct PageTranslation: View {
                         _ = try await script("await globalThis.translator?.waitForText(true)")
                         continue
                     }
-                    if !preloadDict.isEmpty {
-                        _ = try await script("globalThis.translator?.restore()")
-                        if !Task.isCancelled { tab.hasTranslation = false }
-                    }
+                    // Always tear down the MutationObserver on English pages to avoid leaking added DOM nodes.
+                    _ = try? await script("globalThis.translator?.restore()")
+                    if !Task.isCancelled { tab.hasTranslation = false }
                     return
                 }
 
@@ -521,7 +522,7 @@ struct PageTranslation: View {
                 entries.setLanguage(resolvedCode, forHost: resolvedHost)
                 cachePair = PageTranslationCache.pairKey(source: source, target: target)
                 scriptPattern = PageTranslationCache.sourceScriptPattern(for: source, target: target) ?? ""
-                Self.logger.info("Detected \(resolvedCode, privacy: .public) on \(resolvedHost ?? "null", privacy: .public), preloaded=\(preloadDict.count)")
+                Self.logger.info("Detected \(resolvedCode, privacy: .public) on \(resolvedHost ?? "null", privacy: .private), preloaded=\(preloadDict.count)")
 
                 let initial = try await collectUncached(preloaded: preloadDict)
                 Self.logger.info("Initial collect: uncached=\(initial.requests.count)")

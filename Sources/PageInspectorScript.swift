@@ -222,7 +222,11 @@ enum PageInspectorScript {
                     select(selected.parentElement);
                 } else {
                     const child = ancestors.pop();
-                    if (child?.parentElement !== selected) return false;
+                    if (child?.parentElement !== selected) {
+                        ancestors = [];
+                        select(selected);
+                        return false;
+                    }
                     select(child);
                 }
                 return true;

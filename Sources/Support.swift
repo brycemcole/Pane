@@ -110,8 +110,13 @@ nonisolated enum Paths {
     }
 
     static func isLibraryDownload(_ destination: URL) -> Bool {
-        destination.lastPathComponent == "Downloads"
-            && destination.deletingLastPathComponent().lastPathComponent != "Downloads"
+        let std = destination.standardizedFileURL
+        let current = downloads.standardizedFileURL
+        let parentName = std.deletingLastPathComponent().lastPathComponent
+        if std == current { return true }
+        return std.lastPathComponent == "Downloads"
+            && parentName != "Downloads"
+            && parentName != "LockedDownloads"
     }
 
     static var existingEphemeralPrivateDownloads: URL? {
@@ -162,17 +167,20 @@ nonisolated enum Paths {
     static var extensions: URL { directory(support.appending(path: "Extensions", directoryHint: .isDirectory)) }
     static var staging: URL { directory(support.appending(path: "Staging", directoryHint: .isDirectory)) }
 
-    static func wipeAll() {
+    static func wipeAll(for id: UUID? = ProfileStorage.activeID) {
         let fm = FileManager.default
-        let id = ProfileStorage.activeID
-        let sharedDownloads = sharedDownloads(for: id)
-        for dir in [support, sharedDownloads, staging] {
+        let profileSupport = support(for: id)
+        let shared = sharedDownloads(for: id)
+        let profileStaging = profileSupport.appending(path: "Staging", directoryHint: .isDirectory)
+        for dir in [profileSupport, shared, profileStaging] {
             for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
                 if dir == baseSupport && url.lastPathComponent == "Profiles" { continue }
                 try? fm.removeItem(at: url)
             }
         }
-        for dir in [support, staging, downloads, lockedDownloads, extensions] {
+        let profileLocked = profileSupport.appending(path: "LockedDownloads", directoryHint: .isDirectory)
+        let profileExt = profileSupport.appending(path: "Extensions", directoryHint: .isDirectory)
+        for dir in [profileSupport, profileStaging, downloads(for: id), profileLocked, profileExt] {
             _ = directory(dir)
         }
     }
@@ -183,13 +191,26 @@ nonisolated enum Paths {
     }
 
     static func unique(in dir: URL, name: String, avoiding others: [URL] = []) -> URL {
-        var cleaned = name.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedScalars = name.unicodeScalars.map { scalar -> Character in
+            if scalar == "/" || scalar == ":" || CharacterSet.controlCharacters.contains(scalar) {
+                return "-"
+            }
+            return Character(scalar)
+        }
+        var cleaned = String(sanitizedScalars).trimmingCharacters(in: .whitespacesAndNewlines)
         while cleaned.hasPrefix(".") { cleaned.removeFirst() }
-        if cleaned.isEmpty || cleaned == "-" || cleaned == ".." { cleaned = "download" }
+        if cleaned.isEmpty || cleaned == "-" { cleaned = "download" }
         let base = cleaned as NSString
-        let stem = base.deletingPathExtension
-        let ext = base.pathExtension
-        var candidate = dir.appending(path: base as String)
+        var stem = base.deletingPathExtension
+        let ext = String(base.pathExtension.prefix(16))
+        if stem.isEmpty { stem = "download" }
+        // Keep filenames well under APFS's 255-byte UTF-8 limit, leaving room for " 9999.<ext>".
+        let maxStemBytes = max(16, 220 - ext.utf8.count)
+        while stem.utf8.count > maxStemBytes && stem.count > 1 {
+            stem.removeLast()
+        }
+        let initialName = ext.isEmpty ? stem : "\(stem).\(ext)"
+        var candidate = dir.appending(path: initialName)
         var n = 2
         func taken(_ candidate: URL) -> Bool {
             FileManager.default.fileExists(atPath: candidate.path) || others.contains { FileManager.default.fileExists(atPath: $0.appending(path: candidate.lastPathComponent).path) }
@@ -284,8 +305,10 @@ enum PhotoSaver {
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: kind == .video ? .video : .photo, fileURL: url, options: nil)
             }
+        } catch let error as PHPhotosError where kind == .video && (error.code == .invalidResource || error.code == .invalid) {
+            throw Failure(errorDescription: "Photos can't import this video format.")
         } catch {
-            throw Failure(errorDescription: kind == .video ? "Photos can't import this video format." : error.localizedDescription)
+            throw Failure(errorDescription: error.localizedDescription)
         }
     }
 }
@@ -317,8 +340,12 @@ nonisolated enum CRX {
         return String(lower[range])
     }
 
-    static func downloadURL(for id: String) -> URL {
-        URL(string: "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx2,crx3&x=id%3D\(id)%26uc")!
+    static func downloadURL(for id: String) throws -> URL {
+        guard let cleanID = chromeID(from: id),
+              let url = URL(string: "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx2,crx3&x=id%3D\(cleanID)%26uc") else {
+            throw InvalidPackage()
+        }
+        return url
     }
 }
 
@@ -475,50 +502,41 @@ enum Scripts {
         const a = top && top.closest('a[href]');
         const r = box(el && el.getBoundingClientRect ? el : a);
         const rect = r && r.width > 0 ? [r.left, r.top, r.width, r.height] : null;
-        let frame = null;
-        if (el && el.tagName === 'VIDEO' && el.videoWidth > 0 && el.readyState >= 2) {
-          try {
-            const c = document.createElement('canvas');
-            const k = Math.min(1, 640 / el.videoWidth);
-            c.width = Math.round(el.videoWidth * k);
-            c.height = Math.round(el.videoHeight * k);
-            c.getContext('2d').drawImage(el, 0, 0, c.width, c.height);
-            frame = c.toDataURL('image/jpeg', 0.8);
-          } catch (err) {}
-        }
-        return { video, image, link: a ? a.href : null, rect, frame, vw: window.innerWidth, tx: x, ty: y };
+        return { video, image, link: a ? a.href : null, rect, vw: window.innerWidth, tx: x, ty: y };
       };
-      const lift = (info, source) => {
-        if (!info || !info.rect || info.rect.length !== 4 || !source || source === window) return info;
-        const frame = Array.from(document.querySelectorAll('iframe')).find((f) => f.contentWindow === source);
-        const r = frame && frame.getBoundingClientRect();
-        if (!r) return info;
-        const out = Object.assign({}, info);
-        out.rect = [r.left + info.rect[0], r.top + info.rect[1], info.rect[2], info.rect[3]];
-        out.tx = r.left + info.tx;
-        out.ty = r.top + info.ty;
-        out.vw = window.innerWidth;
-        return out;
-      };
+      // Always post directly through the isolated WKContentWorld message handler;
+      // never relay through window.postMessage (which crosses into the untrusted .page world).
       const post = (info) => { try { window.webkit.messageHandlers.paneTouch.postMessage(info) } catch (err) {} };
-      const send = (info, source) => {
-        const data = source && source !== window ? lift(info, source) : info;
-        if (isTop) { window.__paneTouch = data; post(data); }
-        else { try { window.parent.postMessage({ __pane: 1, info: data }, '*'); } catch (err) {} }
-      };
+      let startX = 0, startY = 0, active = false;
       document.addEventListener('touchstart', (e) => {
         const t = e.touches[0];
-        const info = !t || e.touches.length > 1 ? null : describe(t.clientX, t.clientY);
-        send(info, null);
+        if (!t || e.touches.length > 1) {
+          active = false;
+          post(null);
+          return;
+        }
+        startX = t.clientX;
+        startY = t.clientY;
+        active = true;
+        post(describe(t.clientX, t.clientY));
       }, { capture: true, passive: true });
-      window.addEventListener('message', (e) => {
-        if (!e.data || e.data.__pane !== 1) return;
-        send(e.data.info, e.source);
-      });
+      document.addEventListener('touchmove', (e) => {
+        if (!active) return;
+        const t = e.touches[0];
+        if (!t || Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
+          active = false;
+          post({ cancelSnapshot: true });
+        }
+      }, { capture: true, passive: true });
+      const endTouch = () => {
+        if (!active) return;
+        active = false;
+        post({ cancelSnapshot: true });
+      };
+      document.addEventListener('touchend', endTouch, { capture: true, passive: true });
+      document.addEventListener('touchcancel', endTouch, { capture: true, passive: true });
     })();
     """
-
-    static let touchedImage = "return window.__paneTouchedImage || null;"
 
     static let pageMedia = """
     const abs = (u) => { try { return new URL(u, location.href).href } catch (e) { return null } };

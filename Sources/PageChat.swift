@@ -110,6 +110,7 @@ final class PageChat {
         Do not propose transactions, submissions, deletion or account changes.
         """, input: input)
         try Task.checkCancellation()
+        guard sessionID == ChatGPTAccount.shared.sessionID, tab.pageChat === self else { throw CancellationError() }
         let cleanedJSON = Self.stripCodeFences(output)
         let reply = try JSONDecoder().decode(Reply.self, from: Data(cleanedJSON.utf8))
         guard !reply.answer.isEmpty else { throw URLError(.cannotParseResponse) }

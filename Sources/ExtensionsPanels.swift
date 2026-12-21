@@ -36,7 +36,7 @@ struct ExtensionsView: View {
                     Button { store.newTab(url: URL(string: "https://chromewebstore.google.com/category/extensions")!); dismiss() } label: {
                         Label("Browse Chrome Web Store", systemImage: "safari")
                     }
-                    Button { importing = true } label: { Label("Install from Files (.crx or .zip)", systemImage: "folder") }
+                    Button { importing = true } label: { Label("Install from Files…", systemImage: "folder") }
                 } header: {
                     Text("Add Chrome Extension")
                 } footer: {
@@ -55,8 +55,13 @@ struct ExtensionsView: View {
             .navigationTitle("Extensions")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.zip, UTType(filenameExtension: "crx") ?? .data, .data]) { result in
-                if case .success(let url) = result { Task { await manager.installPackage(at: url) } }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.zip, UTType(filenameExtension: "crx") ?? .zip]) { result in
+                switch result {
+                case .success(let url):
+                    Task { await manager.installPackage(at: url) }
+                case .failure(let error):
+                    manager.message = "Couldn't open file: \(error.localizedDescription)"
+                }
             }
             .alert("Extensions", isPresented: Binding(get: { manager.message != nil }, set: { if !$0 { manager.message = nil } })) {
                 Button("OK", role: .cancel) {}
@@ -73,7 +78,7 @@ struct ExtensionsView: View {
     }
 
     private var currentStoreID: String? {
-        guard let url = store.activeTab?.url, url.host()?.contains("chromewebstore.google.com") == true || url.host()?.contains("chrome.google.com") == true else { return nil }
+        guard let url = store.activeTab?.url, BrowserStore.isChromeWebStore(url) else { return nil }
         return CRX.chromeID(from: url.path())
     }
 
@@ -96,15 +101,22 @@ struct ExtensionsView: View {
     }
 
     private func install() {
+        guard let id = CRX.chromeID(from: input) else { return }
         let value = input
-        input = ""
-        Task { await store.extensions.install(chromeStoreInput: value) }
+        Task {
+            await store.extensions.install(chromeStoreInput: value)
+            if store.extensions.installed.contains(where: { $0.id == id }) {
+                input = ""
+            }
+        }
     }
 }
 
 struct ExtensionRow: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var showDiagnostics = false
+    @State private var confirmingRemove = false
     let item: InstalledExtension
 
     var body: some View {
@@ -116,6 +128,7 @@ struct ExtensionRow: View {
                 }
                 .scaledToFit()
                 .frame(width: 36, height: 36)
+                .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name).font(.body.weight(.medium)).lineLimit(1)
                     Text(item.version).font(.caption).foregroundStyle(.secondary)
@@ -123,29 +136,49 @@ struct ExtensionRow: View {
                 Spacer()
                 Toggle("Enabled", isOn: Binding(get: { item.enabled }, set: { manager.setEnabled(item, $0) }))
                     .labelsHidden()
+                    .accessibilityLabel("Enable \(item.name)")
+            }
+            if item.enabled {
+                Toggle("Allow in Private Browsing", isOn: Binding(
+                    get: { item.allowInPrivateBrowsing },
+                    set: { manager.setAllowInPrivateBrowsing(item, $0) }
+                ))
+                .font(.subheadline)
             }
             if !item.problems.isEmpty {
-                Text(item.problems.joined(separator: "\n"))
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(4)
+                DisclosureGroup("Compatibility Details (\(item.problems.count))", isExpanded: $showDiagnostics) {
+                    Text(item.problems.joined(separator: "\n"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(.top, 4)
+                }
+                .font(.caption)
+                .foregroundStyle(.orange)
             }
         }
         .contextMenu {
-            Button {
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { manager.performAction(item) }
-            } label: { Label("Open Popup", systemImage: "rectangle.on.rectangle") }
+            if item.enabled && item.context?.isLoaded == true {
+                Button {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { manager.performAction(item) }
+                } label: { Label("Open Popup", systemImage: "rectangle.on.rectangle") }
+            }
             if item.context?.optionsPageURL != nil {
                 Button {
                     dismiss()
                     manager.openOptions(item)
                 } label: { Label("Settings", systemImage: "gearshape") }
             }
-            Button(role: .destructive) { manager.remove(item) } label: { Label("Remove", systemImage: "trash") }
+            Button(role: .destructive) { confirmingRemove = true } label: { Label("Remove", systemImage: "trash") }
         }
         .swipeActions {
-            Button(role: .destructive) { manager.remove(item) } label: { Label("Remove", systemImage: "trash") }
+            Button(role: .destructive) { confirmingRemove = true } label: { Label("Remove", systemImage: "trash") }
+        }
+        .confirmationDialog("Remove \(item.name)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
+            Button("Remove Extension", role: .destructive) { manager.remove(item) }
+        } message: {
+            Text("This removes the extension and its stored data from this profile.")
         }
     }
 }
