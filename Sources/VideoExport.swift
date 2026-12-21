@@ -19,9 +19,9 @@ nonisolated enum VideoExport: String, CaseIterable, Identifiable, Codable {
     var subtitle: String {
         switch self {
         case .original: "Keep the file as downloaded"
-        case .p1080: "H.264, 1080p"
-        case .p720: "H.264, 720p"
-        case .smaller: "HEVC, compact 1080p"
+        case .p1080: "High quality, up to 1080p"
+        case .p720: "Smaller, up to 720p"
+        case .smaller: "Smallest file size"
         }
     }
 
@@ -154,7 +154,7 @@ nonisolated enum VideoCompressor {
             AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
             AVVideoCompressionPropertiesKey: compression,
         ])
         videoIn.transform = transform
@@ -165,6 +165,9 @@ nonisolated enum VideoCompressor {
 
         var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(videoOut, videoIn)]
         if let audio {
+            let detectedSampleRate: Double = (try? await audio.load(.formatDescriptions).first)
+                .flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate }
+                .flatMap { $0 >= 22_050 && $0 <= 96_000 ? $0 : nil } ?? 48_000
             var stereo = AudioChannelLayout(
                 mChannelLayoutTag: kAudioChannelLayoutTag_Stereo,
                 mChannelBitmap: [],
@@ -174,7 +177,7 @@ nonisolated enum VideoCompressor {
             let stereoData = Data(bytes: &stereo, count: MemoryLayout<AudioChannelLayout>.size)
             let audioOut = AVAssetReaderTrackOutput(track: audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: 44_100,
+                AVSampleRateKey: detectedSampleRate,
                 AVNumberOfChannelsKey: 2,
                 AVChannelLayoutKey: stereoData,
                 AVLinearPCMBitDepthKey: 16,
@@ -184,7 +187,7 @@ nonisolated enum VideoCompressor {
             ])
             let audioIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 44_100,
+                AVSampleRateKey: detectedSampleRate,
                 AVNumberOfChannelsKey: 2,
                 AVEncoderBitRateKey: hevc ? 96_000 : 128_000,
             ])
@@ -203,14 +206,21 @@ nonisolated enum VideoCompressor {
         let cancelled = Flag()
         let progressReporter = ProgressReporter(duration: seconds, report: progress)
         let pumps = pairs.enumerated().map { index, pair in
-            TrackPump(reader: reader, output: pair.0, input: pair.1, cancelled: cancelled, progress: index == 0 ? progressReporter : nil)
+            TrackPump(
+                reader: reader,
+                output: pair.0,
+                input: pair.1,
+                queue: DispatchQueue(label: "pane.compress.\(index)"),
+                cancelled: cancelled,
+                progress: index == 0 ? progressReporter : nil
+            )
         }
         await withTaskCancellationHandler {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 let group = DispatchGroup()
-                for (index, pump) in pumps.enumerated() {
+                for pump in pumps {
                     group.enter()
-                    pump.start(on: DispatchQueue(label: "pane.compress.\(index)")) { group.leave() }
+                    pump.start { group.leave() }
                 }
                 group.notify(queue: .global()) { done.resume() }
             }
@@ -252,6 +262,7 @@ nonisolated final class Flag: @unchecked Sendable {
 nonisolated final class ProgressReporter: @unchecked Sendable {
     private let duration: Double
     private let report: VideoCompressor.Progress?
+    private let lock = NSLock()
     private var reported = -1
 
     init(duration: Double, report: VideoCompressor.Progress?) {
@@ -262,9 +273,12 @@ nonisolated final class ProgressReporter: @unchecked Sendable {
     func observe(_ buffer: CMSampleBuffer) {
         guard duration > 0, let report else { return }
         let percent = Int(min(1, max(0, buffer.presentationTimeStamp.seconds / duration)) * 100)
-        guard percent != reported else { return }
-        reported = percent
-        report(Double(percent) / 100)
+        let shouldReport: Bool = lock.withLock {
+            guard percent != reported else { return false }
+            reported = percent
+            return true
+        }
+        if shouldReport { report(Double(percent) / 100) }
     }
 }
 
@@ -272,22 +286,40 @@ nonisolated final class TrackPump: @unchecked Sendable {
     private let reader: AVAssetReader
     private let output: AVAssetReaderOutput
     private let input: AVAssetWriterInput
+    private let queue: DispatchQueue
     private let cancelled: Flag
     private let progress: ProgressReporter?
     private let lock = NSLock()
     private var finished = false
+    private var started = false
     private var pendingCompletion: (@Sendable () -> Void)?
 
-    init(reader: AVAssetReader, output: AVAssetReaderOutput, input: AVAssetWriterInput, cancelled: Flag, progress: ProgressReporter?) {
+    init(reader: AVAssetReader, output: AVAssetReaderOutput, input: AVAssetWriterInput, queue: DispatchQueue, cancelled: Flag, progress: ProgressReporter?) {
         self.reader = reader
         self.output = output
         self.input = input
+        self.queue = queue
         self.cancelled = cancelled
         self.progress = progress
     }
 
-    func start(on queue: DispatchQueue, completion: @escaping @Sendable () -> Void) {
-        lock.withLock { pendingCompletion = completion }
+    func start(completion: @escaping @Sendable () -> Void) {
+        let alreadyFinished: Bool = lock.withLock {
+            if finished || cancelled.isSet {
+                finished = true
+                return true
+            }
+            started = true
+            pendingCompletion = completion
+            return false
+        }
+        if alreadyFinished {
+            queue.async { [input] in
+                input.markAsFinished()
+                completion()
+            }
+            return
+        }
         input.requestMediaDataWhenReady(on: queue) { [self] in
             let done: (@Sendable () -> Void)? = lock.withLock {
                 guard !finished else { return nil }
@@ -309,15 +341,21 @@ nonisolated final class TrackPump: @unchecked Sendable {
     }
 
     func cancel() {
-        let done: (@Sendable () -> Void)? = lock.withLock {
-            guard !finished else { return nil }
+        let (shouldFinishInput, done): (Bool, (@Sendable () -> Void)?) = lock.withLock {
+            guard !finished else { return (false, nil) }
             finished = true
-            input.markAsFinished()
             let callback = pendingCompletion
             pendingCompletion = nil
-            return callback
+            return (started, callback)
         }
-        done?()
+        if shouldFinishInput {
+            queue.async { [input] in
+                input.markAsFinished()
+                done?()
+            }
+        } else {
+            done?()
+        }
     }
 }
 

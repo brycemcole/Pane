@@ -57,6 +57,7 @@ final class BrowserTab: NSObject, Identifiable {
     }
     @ObservationIgnored private var securityScopedURL: URL?
     @ObservationIgnored private var touchSnapshotToken = 0
+    @ObservationIgnored private var touchSnapshotTask: Task<Void, Never>?
     @ObservationIgnored var previewID = UUID()
     @ObservationIgnored private var captureNumber = 0
     @ObservationIgnored private var acceptedCapture = 0
@@ -71,6 +72,8 @@ final class BrowserTab: NSObject, Identifiable {
     var inspector: PageInspector?
     @ObservationIgnored private var observations: [AnyCancellable] = []
     @ObservationIgnored var lastTouch: [String: Any]?
+    @ObservationIgnored var lastTouchIsMainFrame = true
+    @ObservationIgnored var mainViewportWidth: Double?
     @ObservationIgnored private var menuLocation = CGPoint.zero
     @ObservationIgnored private var menuPreviewRect: CGRect?
     @ObservationIgnored private var touchSnapshot: UIImage?
@@ -110,6 +113,7 @@ final class BrowserTab: NSObject, Identifiable {
             self?.lastTouch = nil
             self?.touchSnapshot = nil
             self?.touchSnapshotRect = nil
+            self?.cancelPendingTouchSnapshot()
         }
         webView.addGestureRecognizer(locator)
         let changes: [(AnyPublisher<Void, Never>, WKWebExtension.TabChangedProperties)] = [
@@ -121,7 +125,7 @@ final class BrowserTab: NSObject, Identifiable {
             (webView.publisher(for: \.canGoForward).map { _ in }.eraseToAnyPublisher(), []),
         ]
         observations = changes.map { publisher, property in
-            publisher.receive(on: DispatchQueue.main).sink { [weak self] in self?.sync(property) }
+            publisher.sink { [weak self] in self?.sync(property) }
         }
     }
 
@@ -207,18 +211,16 @@ final class BrowserTab: NSObject, Identifiable {
         isMuted.toggle()
         let muted = isMuted
         let js = """
-        (function(muted) {
-            document.querySelectorAll('video, audio').forEach(el => {
-                if (muted) {
-                    if (!el.muted) { el.dataset.paneMuted = '1'; el.muted = true; }
-                } else if (el.dataset.paneMuted === '1') {
-                    delete el.dataset.paneMuted;
-                    el.muted = false;
-                }
-            });
-        })(\(muted ? "true" : "false"));
+        document.querySelectorAll('video, audio').forEach(el => {
+            if (muted) {
+                if (!el.muted) { el.dataset.paneMuted = '1'; el.muted = true; }
+            } else if (el.dataset.paneMuted === '1') {
+                delete el.dataset.paneMuted;
+                el.muted = false;
+            }
+        });
         """
-        webView.evaluateJavaScript(js) { _, _ in }
+        webView.callAsyncJavaScript(js, arguments: ["muted": muted], in: nil, in: .defaultClient) { _ in }
         store?.showToast(muted ? "Tab muted" : "Tab unmuted")
     }
 
@@ -239,12 +241,15 @@ final class BrowserTab: NSObject, Identifiable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let filename = (name.isEmpty ? "Page" : String(name.prefix(64))) + ".pdf"
         store?.showToast("Creating PDF…")
+        let dir = saveToDownloads ? (isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads) : Paths.staging
         Task {
             do {
                 let data = try await webView.pdf()
-                let dir = saveToDownloads ? (isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads) : Paths.staging
-                let target = Paths.unique(in: dir, name: filename)
-                try data.write(to: target, options: .atomic)
+                let target: URL = try await Task.detached(priority: .userInitiated) {
+                    let destination = Paths.unique(in: dir, name: filename)
+                    try data.write(to: destination, options: [.atomic, .completeFileProtectionUnlessOpen])
+                    return destination
+                }.value
                 if saveToDownloads {
                     store?.downloads.refresh()
                     store?.showToast("Saved \(target.lastPathComponent)")
@@ -373,8 +378,17 @@ final class TouchRelay: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let tab = store?.tabs.first(where: { $0.webView === message.webView }) else { return }
-        tab.lastTouch = message.body as? [String: Any]
-        tab.captureTouchSnapshot()
+        if let dict = message.body as? [String: Any], dict["cancelSnapshot"] as? Bool == true {
+            tab.cancelPendingTouchSnapshot()
+            return
+        }
+        let body = message.body as? [String: Any]
+        tab.lastTouchIsMainFrame = message.frameInfo.isMainFrame
+        if message.frameInfo.isMainFrame, let vw = body?["vw"] as? Double, vw > 0 {
+            tab.mainViewportWidth = vw
+        }
+        tab.lastTouch = body
+        tab.scheduleTouchSnapshot()
     }
 }
 
@@ -384,7 +398,7 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
         guard inspector == nil, !scroll.isDragging, !scroll.isDecelerating, let store, let target = lastTouch,
               let menu = store.menu(for: target, link: nil, in: self) else { return nil }
         menuLocation = location
-        let rect = touchRect
+        let rect = touchRect ?? Self.previewRect(from: target, touchPoint: touchPoint, in: webView, isMainFrame: lastTouchIsMainFrame, mainViewportWidth: mainViewportWidth)
         menuPreviewRect = rect
         menuSnapshot = rect != nil && rect == touchSnapshotRect ? touchSnapshot : nil
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
@@ -440,34 +454,51 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
         return UITargetedPreview(view: anchor, parameters: parameters)
     }
 
-    func captureTouchSnapshot() {
+    func cancelPendingTouchSnapshot() {
+        touchSnapshotToken &+= 1
+        touchSnapshotTask?.cancel()
+        touchSnapshotTask = nil
+    }
+
+    func scheduleTouchSnapshot() {
         touchSnapshotToken &+= 1
         let token = touchSnapshotToken
+        touchSnapshotTask?.cancel()
+        touchSnapshotTask = nil
         touchSnapshot = nil
         touchSnapshotRect = nil
-        guard let target = lastTouch, let rect = Self.previewRect(from: target, touchPoint: touchPoint, in: webView),
+        guard let target = lastTouch,
+              let rect = Self.previewRect(from: target, touchPoint: touchPoint, in: webView, isMainFrame: lastTouchIsMainFrame, mainViewportWidth: mainViewportWidth),
               rect.width > 1, rect.height > 1 else { return }
         touchRect = rect
-        if let frame = target["frame"] as? String, let comma = frame.firstIndex(of: ","),
-           let data = Data(base64Encoded: String(frame[frame.index(after: comma)...])), let image = UIImage(data: data) {
-            touchSnapshot = image
-            touchSnapshotRect = rect
-            return
-        }
-        let config = WKSnapshotConfiguration()
-        config.rect = rect
-        config.snapshotWidth = NSNumber(value: Double(rect.width))
-        webView.takeSnapshot(with: config) { [weak self] image, _ in
-            guard let self, self.touchSnapshotToken == token else { return }
-            self.touchSnapshot = image
-            self.touchSnapshotRect = rect
+        // Defer snapshot capture so taps and scrolling never trigger WKWebView.takeSnapshot.
+        touchSnapshotTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, let self, self.touchSnapshotToken == token else { return }
+            let scroll = self.webView.scrollView
+            guard !scroll.isDragging, !scroll.isDecelerating else { return }
+            let config = WKSnapshotConfiguration()
+            config.rect = rect
+            config.snapshotWidth = NSNumber(value: Double(rect.width))
+            self.webView.takeSnapshot(with: config) { [weak self] image, _ in
+                guard let self, self.touchSnapshotToken == token else { return }
+                self.touchSnapshot = image
+                self.touchSnapshotRect = rect
+            }
         }
     }
 
-    private static func previewRect(from target: [String: Any], touchPoint: CGPoint, in webView: WKWebView) -> CGRect? {
-        guard let rect = target["rect"] as? [Double], rect.count == 4, let width = target["vw"] as? Double, width > 0,
+    private static func previewRect(from target: [String: Any], touchPoint: CGPoint, in webView: WKWebView, isMainFrame: Bool, mainViewportWidth: Double?) -> CGRect? {
+        guard let rect = target["rect"] as? [Double], rect.count == 4,
               let tx = target["tx"] as? Double, let ty = target["ty"] as? Double else { return nil }
-        let scale = webView.bounds.width / width
+        let scale: Double
+        if isMainFrame, let width = target["vw"] as? Double, width > 0 {
+            scale = Double(webView.bounds.width) / width
+        } else if let mainVW = mainViewportWidth, mainVW > 0 {
+            scale = Double(webView.bounds.width) / mainVW
+        } else {
+            scale = Double(webView.scrollView.zoomScale)
+        }
         let dx = touchPoint.x - tx * scale
         let dy = touchPoint.y - ty * scale
         let full = CGRect(x: rect[0] * scale + dx, y: rect[1] * scale + dy, width: rect[2] * scale, height: rect[3] * scale)
@@ -480,6 +511,53 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
         webView.reload()
     }
 
+}
+
+private nonisolated final class OneShotCallback<Value>: @unchecked Sendable {
+    private final class RunBox: @unchecked Sendable {
+        let run: () -> Void
+        init(_ run: @escaping () -> Void) { self.run = run }
+    }
+
+    private let lock = NSLock()
+    private var handler: ((Value) -> Void)?
+    private let fallback: Value
+
+    init(fallback: Value, _ handler: @escaping (Value) -> Void) {
+        self.fallback = fallback
+        self.handler = handler
+    }
+
+    func invoke(_ value: Value) {
+        let fn: ((Value) -> Void)? = lock.withLock {
+            let current = handler
+            handler = nil
+            return current
+        }
+        guard let fn else { return }
+        if Thread.isMainThread {
+            fn(value)
+        } else {
+            let box = RunBox { fn(value) }
+            DispatchQueue.main.async { box.run() }
+        }
+    }
+
+    deinit {
+        let fn: ((Value) -> Void)? = lock.withLock {
+            let current = handler
+            handler = nil
+            return current
+        }
+        guard let fn else { return }
+        let fallbackValue = fallback
+        if Thread.isMainThread {
+            fn(fallbackValue)
+        } else {
+            let box = RunBox { fn(fallbackValue) }
+            DispatchQueue.main.async { box.run() }
+        }
+    }
 }
 
 extension BrowserTab: WKNavigationDelegate {
@@ -542,16 +620,16 @@ extension BrowserTab: WKNavigationDelegate {
             return decisionHandler(.cancel, preferences)
         }
         let isHistoryStep = navigationAction.navigationType == .backForward
-        if let scheme = url.scheme?.lowercased(), ["file", "data"].contains(scheme),
-           navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted {
-            let sameLocalAnchor = scheme == "file"
-                && url.fragment != nil
-                && url.standardizedFileURL.deletingLastPathComponent() == webView.url?.standardizedFileURL.deletingLastPathComponent()
-            if !sameLocalAnchor {
+        if let scheme = url.scheme?.lowercased(), ["file", "data"].contains(scheme) {
+            let allowedLocalFile = scheme == "file"
+                && (url.standardizedFileURL == self.url?.standardizedFileURL
+                    || (url.fragment != nil && url.standardizedFileURL.path == webView.url?.standardizedFileURL.path))
+            let allowedSubframeData = scheme == "data" && !isMainFrame
+            if !allowedLocalFile && !allowedSubframeData {
                 return decisionHandler(.cancel, preferences)
             }
         }
-        if let store, navigationAction.targetFrame?.isMainFrame ?? true {
+        if let store, isMainFrame {
             store.settings.apply(to: preferences)
             if store.isJavaScriptDisabled(for: url) {
                 preferences.allowsContentJavaScript = false
@@ -561,7 +639,7 @@ extension BrowserTab: WKNavigationDelegate {
             let currentAgent = webView.customUserAgent.flatMap { $0.isEmpty ? nil : $0 }
             if currentAgent != agent {
                 webView.customUserAgent = agent
-                if !isHistoryStep {
+                if !isHistoryStep && method == "GET" {
                     decisionHandler(.cancel, preferences)
                     webView.load(navigationAction.request)
                     return
@@ -569,6 +647,9 @@ extension BrowserTab: WKNavigationDelegate {
             }
         } else if let store {
             store.settings.apply(to: preferences)
+            if store.isJavaScriptDisabled(for: webView.url ?? url) || store.isJavaScriptDisabled(for: url) {
+                preferences.allowsContentJavaScript = false
+            }
         }
         decisionHandler(.allow, preferences)
     }
@@ -576,14 +657,7 @@ extension BrowserTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let disposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
         guard disposition.hasPrefix("attachment") || !navigationResponse.canShowMIMEType else { return decisionHandler(.allow) }
-        if navigationResponse.isForMainFrame, mainFrameMethod == "GET", let url = navigationResponse.response.url,
-           ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let store {
-            let downloadDir = isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads
-            if store.downloads.start(url, in: webView, into: downloadDir, export: store.settings.videoExport) {
-                store.showToast("Downloading…")
-            }
-            return decisionHandler(.cancel)
-        }
+        // Let WKWebView convert the already-open response into a WKDownload so single-use/signed URLs are not re-fetched.
         decisionHandler(.download)
     }
 
@@ -601,6 +675,7 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         snapshotTask?.cancel()
+        cancelPendingTouchSnapshot()
         loadError = nil
         lastTouch = nil
         touchRect = nil
@@ -614,6 +689,7 @@ extension BrowserTab: WKNavigationDelegate {
         loadError = nil
         snapshot = nil
         startPageSnapshot = nil
+        cancelPendingTouchSnapshot()
         lastTouch = nil
         touchRect = nil
         touchSnapshot = nil
@@ -634,7 +710,7 @@ extension BrowserTab: WKNavigationDelegate {
         loadError = nil
         applyElementRules()
         if isMuted {
-            webView.evaluateJavaScript("document.querySelectorAll('video, audio').forEach(el => { el.muted = true; });") { _, _ in }
+            webView.callAsyncJavaScript("document.querySelectorAll('video, audio').forEach(el => { el.muted = true; });", arguments: [:], in: nil, in: .defaultClient) { _ in }
         }
         if let store, store.wantsAutoReader(webView.url), !isReaderMode {
             enterReaderMode()
@@ -716,6 +792,9 @@ extension BrowserTab: WKNavigationDelegate {
                 completionHandler(.cancelAuthenticationChallenge, nil)
                 return
             }
+            let guardHandler = OneShotCallback<(URLSession.AuthChallengeDisposition, URLCredential?)>(
+                fallback: (.cancelAuthenticationChallenge, nil)
+            ) { completionHandler($0.0, $0.1) }
             let realm = space.realm.map { " (\($0))" } ?? ""
             let alert = UIAlertController(
                 title: "Sign in to \(space.host)",
@@ -725,12 +804,12 @@ extension BrowserTab: WKNavigationDelegate {
             alert.addTextField { $0.placeholder = "Username"; $0.autocapitalizationType = .none; $0.autocorrectionType = .no }
             alert.addTextField { $0.placeholder = "Password"; $0.isSecureTextEntry = true }
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-                completionHandler(.cancelAuthenticationChallenge, nil)
+                guardHandler.invoke((.cancelAuthenticationChallenge, nil))
             })
             alert.addAction(UIAlertAction(title: "Sign In", style: .default) { [weak alert] _ in
                 let user = alert?.textFields?.first?.text ?? ""
                 let pass = alert?.textFields?.last?.text ?? ""
-                completionHandler(.useCredential, URLCredential(user: user, password: pass, persistence: .forSession))
+                guardHandler.invoke((.useCredential, URLCredential(user: user, password: pass, persistence: .forSession)))
             })
             top.present(alert, animated: true)
             return
@@ -777,6 +856,7 @@ extension BrowserTab: WKUIDelegate {
             decisionHandler(.deny)
             return
         }
+        let guardHandler = OneShotCallback<WKPermissionDecision>(fallback: .deny, decisionHandler)
         let target: String
         switch type {
         case .camera: target = "your camera"
@@ -790,8 +870,8 @@ extension BrowserTab: WKUIDelegate {
             message: nil,
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "Don’t Allow", style: .cancel) { _ in decisionHandler(.deny) })
-        alert.addAction(UIAlertAction(title: "Allow", style: .default) { _ in decisionHandler(.grant) })
+        alert.addAction(UIAlertAction(title: "Don’t Allow", style: .cancel) { _ in guardHandler.invoke(.deny) })
+        alert.addAction(UIAlertAction(title: "Allow", style: .default) { _ in guardHandler.invoke(.grant) })
         top.present(alert, animated: true)
     }
 
@@ -804,25 +884,28 @@ extension BrowserTab: WKUIDelegate {
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         guard store?.activeTab === self, let top = presentableTopController() else { return completionHandler() }
+        let guardHandler = OneShotCallback<Void>(fallback: (), completionHandler)
         let alert = UIAlertController(title: frame.request.url?.host(), message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in guardHandler.invoke(()) })
         top.present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         guard store?.activeTab === self, let top = presentableTopController() else { return completionHandler(false) }
+        let guardHandler = OneShotCallback<Bool>(fallback: false, completionHandler)
         let alert = UIAlertController(title: frame.request.url?.host(), message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in guardHandler.invoke(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in guardHandler.invoke(true) })
         top.present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
         guard store?.activeTab === self, let top = presentableTopController() else { return completionHandler(nil) }
+        let guardHandler = OneShotCallback<String?>(fallback: nil, completionHandler)
         let alert = UIAlertController(title: frame.request.url?.host(), message: prompt, preferredStyle: .alert)
         alert.addTextField { $0.text = defaultText }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in completionHandler(alert?.textFields?.first?.text) })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in guardHandler.invoke(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in guardHandler.invoke(alert?.textFields?.first?.text) })
         top.present(alert, animated: true)
     }
 

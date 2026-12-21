@@ -23,10 +23,16 @@ nonisolated enum MediaDiskCache {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var pruning = false
     nonisolated(unsafe) private static var activeParts: Set<String> = []
+    nonisolated(unsafe) private static var activeReaders: [String: Int] = [:]
 
-    private static var root: URL {
+    private static var baseRoot: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         return base.appending(path: "PaneMediaCache", directoryHint: .isDirectory)
+    }
+
+    private static func root(for profileID: UUID?) -> URL {
+        let bucket = profileID?.uuidString ?? "default"
+        return baseRoot.appending(path: bucket, directoryHint: .isDirectory)
     }
 
     private static func normalizedKey(_ url: URL) -> String {
@@ -37,57 +43,88 @@ nonisolated enum MediaDiskCache {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func dataURL(for key: String) -> URL {
-        root.appending(path: "\(key).data")
+    private static func dataURL(for key: String, profileID: UUID?) -> URL {
+        root(for: profileID).appending(path: "\(key).data")
     }
 
-    private static func metaURL(for key: String) -> URL {
-        root.appending(path: "\(key).meta")
+    private static func metaURL(for key: String, profileID: UUID?) -> URL {
+        root(for: profileID).appending(path: "\(key).meta")
     }
 
-    static func cachedFile(for url: URL) -> CachedEntry? {
+    static func cachedFile(for url: URL, profileID: UUID? = ProfileStorage.activeID) -> CachedEntry? {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         let key = normalizedKey(url)
-        let data = dataURL(for: key)
+        let data = dataURL(for: key, profileID: profileID)
         return lock.withLock {
             let fm = FileManager.default
             guard fm.fileExists(atPath: data.path) else { return nil }
             let size = (try? fm.attributesOfItem(atPath: data.path)[.size] as? NSNumber)?.int64Value ?? 0
             guard size > 0 else {
                 try? fm.removeItem(at: data)
-                try? fm.removeItem(at: metaURL(for: key))
+                try? fm.removeItem(at: metaURL(for: key, profileID: profileID))
                 return nil
             }
             try? fm.setAttributes([.modificationDate: Date.now], ofItemAtPath: data.path)
-            let meta = (try? Data(contentsOf: metaURL(for: key))).flatMap { try? JSONDecoder().decode(Meta.self, from: $0) }
+            let meta = (try? Data(contentsOf: metaURL(for: key, profileID: profileID))).flatMap { try? JSONDecoder().decode(Meta.self, from: $0) }
             let fallback = url.lastPathComponent.isEmpty ? "Download" : url.lastPathComponent
             return CachedEntry(fileURL: data, filename: meta?.filename ?? fallback, mimeType: meta?.mimeType)
         }
     }
 
-    static func store(data: Data, for url: URL, response: URLResponse?) {
+    static func retainReader(for fileURL: URL) {
+        lock.withLock { activeReaders[fileURL.path, default: 0] += 1 }
+    }
+
+    static func releaseReader(for fileURL: URL) {
+        lock.withLock {
+            let count = (activeReaders[fileURL.path] ?? 0) - 1
+            if count <= 0 { activeReaders.removeValue(forKey: fileURL.path) }
+            else { activeReaders[fileURL.path] = count }
+        }
+    }
+
+    static func store(data: Data, for url: URL, response: URLResponse?, profileID: UUID? = ProfileStorage.activeID) {
         guard !data.isEmpty, Int64(data.count) <= maxSingleFileBytes else { return }
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
         let key = normalizedKey(url)
-        lock.withLock {
-            let fm = FileManager.default
-            do {
-                try fm.createDirectory(at: root, withIntermediateDirectories: true)
-                try data.write(to: dataURL(for: key), options: .atomic)
-                let name = BackgroundDownloader.filename(suggested: response?.suggestedFilename, response: response)
-                let meta = Meta(filename: name, mimeType: response?.mimeType, contentLength: Int64(data.count))
-                if let encoded = try? JSONEncoder().encode(meta) {
-                    try encoded.write(to: metaURL(for: key), options: .atomic)
-                }
-            } catch {}
+        let dir = root(for: profileID)
+        let target = dataURL(for: key, profileID: profileID)
+        let metaTarget = metaURL(for: key, profileID: profileID)
+        let name = BackgroundDownloader.filename(suggested: response?.suggestedFilename, response: response)
+        let meta = Meta(filename: name, mimeType: response?.mimeType, contentLength: Int64(data.count))
+        let encodedMeta = try? JSONEncoder().encode(meta)
+        // Write file payload to a unique temp path outside the lock to avoid blocking readers/UI.
+        let fm = FileManager.default
+        let temp = dir.appending(path: ".\(key)-\(UUID().uuidString).tmp")
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: temp, options: .completeFileProtectionUnlessOpen)
+        } catch {
+            try? fm.removeItem(at: temp)
+            return
         }
-        schedulePrune()
+        lock.withLock {
+            do {
+                if fm.fileExists(atPath: target.path) {
+                    _ = try fm.replaceItemAt(target, withItemAt: temp)
+                } else {
+                    try fm.moveItem(at: temp, to: target)
+                }
+                if let encodedMeta {
+                    try encodedMeta.write(to: metaTarget, options: [.atomic, .completeFileProtectionUnlessOpen])
+                }
+            } catch {
+                try? fm.removeItem(at: temp)
+            }
+        }
+        schedulePrune(for: profileID)
     }
 
-    static func makePartURL(for url: URL) -> URL {
-        let part = root.appending(path: "\(normalizedKey(url))-\(UUID().uuidString).part")
+    static func makePartURL(for url: URL, profileID: UUID? = ProfileStorage.activeID) -> URL {
+        let dir = root(for: profileID)
+        let part = dir.appending(path: "\(normalizedKey(url))-\(UUID().uuidString).part")
         lock.withLock {
-            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             activeParts.insert(part.path)
         }
         return part
@@ -97,15 +134,16 @@ nonisolated enum MediaDiskCache {
         lock.withLock { _ = activeParts.remove(partURL.path) }
     }
 
-    static func promotePart(_ partURL: URL, for url: URL, filename: String, mimeType: String?, contentLength: Int64) {
+    static func promotePart(_ partURL: URL, for url: URL, filename: String, mimeType: String?, contentLength: Int64, profileID: UUID? = ProfileStorage.activeID) {
         let key = normalizedKey(url)
-        let target = dataURL(for: key)
+        let dir = root(for: profileID)
+        let target = dataURL(for: key, profileID: profileID)
         lock.withLock {
             _ = activeParts.remove(partURL.path)
             let fm = FileManager.default
             guard fm.fileExists(atPath: partURL.path) else { return }
             do {
-                try fm.createDirectory(at: root, withIntermediateDirectories: true)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 if fm.fileExists(atPath: target.path) {
                     _ = try fm.replaceItemAt(target, withItemAt: partURL)
                 } else {
@@ -113,23 +151,25 @@ nonisolated enum MediaDiskCache {
                 }
                 let meta = Meta(filename: filename, mimeType: mimeType, contentLength: contentLength)
                 if let encoded = try? JSONEncoder().encode(meta) {
-                    try encoded.write(to: metaURL(for: key), options: .atomic)
+                    try encoded.write(to: metaURL(for: key, profileID: profileID), options: [.atomic, .completeFileProtectionUnlessOpen])
                 }
             } catch {
                 try? fm.removeItem(at: partURL)
             }
         }
-        schedulePrune()
+        schedulePrune(for: profileID)
     }
 
-    static func clearAll() {
+    static func clearAll(profileID: UUID? = ProfileStorage.activeID) {
+        let dir = root(for: profileID)
         lock.withLock {
-            try? FileManager.default.removeItem(at: root)
-            activeParts.removeAll()
+            try? FileManager.default.removeItem(at: dir)
+            let prefix = dir.path
+            activeParts = activeParts.filter { !$0.hasPrefix(prefix) }
         }
     }
 
-    private static func schedulePrune() {
+    private static func schedulePrune(for profileID: UUID?) {
         let shouldStart = lock.withLock { () -> Bool in
             if pruning { return false }
             pruning = true
@@ -138,38 +178,40 @@ nonisolated enum MediaDiskCache {
         guard shouldStart else { return }
         Task.detached(priority: .utility) {
             defer { lock.withLock { pruning = false } }
-            prune()
+            prune(profileID: profileID)
         }
     }
 
-    private static func prune() {
-        lock.withLock {
-            let fm = FileManager.default
-            let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
-            guard let urls = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
-            let staleCutoff = Date.now.addingTimeInterval(-3600)
-            var entries: [(url: URL, size: Int64, modified: Date)] = []
-            var total: Int64 = 0
-            for url in urls {
-                let values = try? url.resourceValues(forKeys: Set(keys))
-                let modified = values?.contentModificationDate ?? .distantPast
-                if url.pathExtension == "part" {
-                    if !activeParts.contains(url.path), modified < staleCutoff { try? fm.removeItem(at: url) }
-                    continue
-                }
-                guard url.pathExtension == "data" else { continue }
-                let size = Int64(values?.fileSize ?? 0)
-                total += size
-                entries.append((url, size, modified))
+    private static func prune(profileID: UUID?) {
+        let dir = root(for: profileID)
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
+        let staleCutoff = Date.now.addingTimeInterval(-3600)
+        var entries: [(url: URL, size: Int64, modified: Date)] = []
+        var total: Int64 = 0
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            let modified = values?.contentModificationDate ?? .distantPast
+            if url.pathExtension == "part" {
+                let isActive = lock.withLock { activeParts.contains(url.path) }
+                if !isActive, modified < staleCutoff { try? fm.removeItem(at: url) }
+                continue
             }
-            guard total > maxTotalBytes else { return }
-            entries.sort { $0.modified < $1.modified }
-            for entry in entries {
-                guard total > maxTotalBytes else { break }
-                try? fm.removeItem(at: entry.url)
-                try? fm.removeItem(at: entry.url.deletingPathExtension().appendingPathExtension("meta"))
-                total -= entry.size
-            }
+            guard url.pathExtension == "data" else { continue }
+            let size = Int64(values?.fileSize ?? 0)
+            total += size
+            entries.append((url, size, modified))
+        }
+        guard total > maxTotalBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            guard total > maxTotalBytes else { break }
+            let canRemove = lock.withLock { (activeReaders[entry.url.path] ?? 0) == 0 }
+            guard canRemove else { continue }
+            try? fm.removeItem(at: entry.url)
+            try? fm.removeItem(at: entry.url.deletingPathExtension().appendingPathExtension("meta"))
+            total -= entry.size
         }
     }
 }
@@ -225,6 +267,7 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
     private let referer: URL?
     private let cookieHeader: String?
     private let userAgent: String?
+    private let profileID: UUID?
     private let queue = DispatchQueue(label: "com.bryce.pane.mediacache.loader")
     private let delegateProxy = WeakSessionDelegate()
     private var _session: URLSession?
@@ -255,23 +298,24 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
     private var promoted = false
     private var cachingDisabled = false
 
-    static func asset(for url: URL, referer: URL?, cookieHeader: String?, userAgent: String?) -> AVURLAsset? {
+    static func asset(for url: URL, referer: URL?, cookieHeader: String?, userAgent: String?, profileID: UUID? = ProfileStorage.activeID) -> AVURLAsset? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         components.scheme = schemePrefix + scheme
         guard let customURL = components.url else { return nil }
         let asset = AVURLAsset(url: customURL)
-        let loader = CachingResourceLoader(originalURL: url, referer: referer, cookieHeader: cookieHeader, userAgent: userAgent)
+        let loader = CachingResourceLoader(originalURL: url, referer: referer, cookieHeader: cookieHeader, userAgent: userAgent, profileID: profileID)
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         objc_setAssociatedObject(asset, &associationKey, loader, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return asset
     }
 
-    private init(originalURL: URL, referer: URL?, cookieHeader: String?, userAgent: String?) {
+    private init(originalURL: URL, referer: URL?, cookieHeader: String?, userAgent: String?, profileID: UUID?) {
         self.originalURL = originalURL
         self.referer = referer
         self.cookieHeader = cookieHeader
         self.userAgent = userAgent
+        self.profileID = profileID
         self.filename = originalURL.lastPathComponent.isEmpty ? "video.mp4" : originalURL.lastPathComponent
         super.init()
     }
@@ -287,9 +331,12 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
-        if let cached = MediaDiskCache.cachedFile(for: originalURL),
-           serveFromFile(cached.fileURL, mimeType: cached.mimeType, for: loadingRequest) {
-            return true
+        if let cached = MediaDiskCache.cachedFile(for: originalURL, profileID: profileID) {
+            MediaDiskCache.retainReader(for: cached.fileURL)
+            defer { MediaDiskCache.releaseReader(for: cached.fileURL) }
+            if serveFromFile(cached.fileURL, mimeType: cached.mimeType, for: loadingRequest) {
+                return true
+            }
         }
         if let dataRequest = loadingRequest.dataRequest,
            let partURL,
@@ -395,6 +442,14 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
         }
 
         fillContentInfo(entry.loadingRequest.contentInformationRequest)
+        // For header-only probes (no dataRequest), finish immediately so a server ignoring Range
+        // and replying 200 OK doesn't download the entire video body before playback starts.
+        if entry.loadingRequest.dataRequest == nil {
+            entry.loadingRequest.finishLoading()
+            active.removeValue(forKey: dataTask.taskIdentifier)
+            completionHandler(.cancel)
+            return
+        }
         completionHandler(.allow)
     }
 
@@ -425,7 +480,7 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
                 } else {
                     let lo = Int(overlapStart - chunkStart)
                     let hi = Int(overlapEnd - chunkStart)
-                    dataRequest.respond(with: data[lo..<hi])
+                    dataRequest.respond(with: data[(data.startIndex + lo)..<(data.startIndex + hi)])
                 }
             }
         }
@@ -436,9 +491,9 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let entry = active.removeValue(forKey: task.taskIdentifier) else { return }
         if let error = error as NSError? {
-            if error.code != NSURLErrorCancelled {
-                entry.loadingRequest.finishLoading(with: error)
-            }
+            // Only entries still in `active` reach here (didCancel already removed cancelled requests),
+            // so even NSURLErrorCancelled from the network stack must finish the loadingRequest.
+            entry.loadingRequest.finishLoading(with: error)
             return
         }
         if entry.statusCode == 200, contentLength <= 0, entry.currentOffset > 0 {
@@ -457,7 +512,7 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
 
     private func writeToPart(_ data: Data, at offset: Int64) {
         if fileHandle == nil {
-            let url = MediaDiskCache.makePartURL(for: originalURL)
+            let url = MediaDiskCache.makePartURL(for: originalURL, profileID: profileID)
             guard FileManager.default.createFile(atPath: url.path, contents: nil),
                   let handle = try? FileHandle(forUpdating: url) else {
                 disableCaching()
@@ -505,7 +560,7 @@ nonisolated final class CachingResourceLoader: NSObject, AVAssetResourceLoaderDe
         try? fileHandle?.synchronize()
         try? fileHandle?.close()
         fileHandle = nil
-        MediaDiskCache.promotePart(partURL, for: originalURL, filename: filename, mimeType: mimeType, contentLength: contentLength)
+        MediaDiskCache.promotePart(partURL, for: originalURL, filename: filename, mimeType: mimeType, contentLength: contentLength, profileID: profileID)
     }
 
     private func disableCaching() {
