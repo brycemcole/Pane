@@ -74,7 +74,10 @@ final class BrowserStore: NSObject {
         popupsAllowedHosts = Set((d.stringArray(forKey: PaneDefaults.Key.popupsAllowedHosts) ?? []).map { $0.lowercased() })
         javaScriptDisabledHosts = Set((d.stringArray(forKey: PaneDefaults.Key.javaScriptDisabledHosts) ?? []).map { $0.lowercased() })
         let savedZoom = d.dictionary(forKey: PaneDefaults.Key.pageZoom) as? [String: Double] ?? [:]
-        pageZoomByHost = Dictionary(uniqueKeysWithValues: savedZoom.map { ($0.key.lowercased(), $0.value) })
+        pageZoomByHost = savedZoom.reduce(into: [:]) { zoom, entry in
+            let host = entry.key.lowercased()
+            zoom[host] = savedZoom[host] ?? entry.value
+        }
         super.init()
         loadTabGroups()
         isLocked = settings.appLock

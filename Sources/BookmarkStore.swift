@@ -149,7 +149,18 @@ final class BookmarkStore {
                 nextFolders = previousFolders
             }
         }
-        folders = nextFolders
+        var positions: [UUID: Int] = [:]
+        var uniqueFolders: [BookmarkFolder] = []
+        for folder in nextFolders {
+            if let index = positions[folder.id] {
+                // A conflicting copy must never make a locked folder public.
+                if folder.isLocked { uniqueFolders[index].isLocked = true }
+            } else {
+                positions[folder.id] = uniqueFolders.count
+                uniqueFolders.append(folder)
+            }
+        }
+        folders = uniqueFolders
 
         if let data = try? Data(contentsOf: file) {
             if let versioned = try? JSONDecoder().decode(BookmarksData.self, from: data) {

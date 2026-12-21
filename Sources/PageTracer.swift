@@ -28,7 +28,7 @@ final class PageTracer: NSObject, WKNavigationDelegate {
     func trace(_ url: URL) async -> URL? {
         UIApplication.shared.topViewController?.view.window?.addSubview(webView)
         webView.load(URLRequest(url: url))
-        let result = await withTaskCancellationHandler {
+        let result: URL? = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if self.finished {
                     continuation.resume(returning: nil)
