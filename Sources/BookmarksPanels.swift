@@ -3,6 +3,7 @@ import SwiftUI
 
 struct StartPage: View {
     @Environment(BrowserStore.self) private var store
+    @Environment(\.dynamicTypeSize) private var typeSize
     let open: (URL) -> Void
     @State private var shownFolder: BookmarkFolder?
     @State private var customizing = false
@@ -44,6 +45,7 @@ struct StartPage: View {
     var body: some View {
         let favoriteFolders = store.bookmarks.folders(favorite: true)
         let favorites = store.bookmarks.favorites.filter { store.privateMode || $0.feed == nil }
+        let flowColumns = typeSize.isAccessibilitySize ? 2 : 4
         ScrollView {
             VStack(alignment: .leading, spacing: 32) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -51,11 +53,11 @@ struct StartPage: View {
                         store.requestedSheet = .favorites
                     }
                     if favorites.isEmpty && favoriteFolders.isEmpty {
-                        Text("Tap Favorite at the top of the More menu on any page to keep it here.")
+                        Text("Tap Save in the More menu on any page to add a favorite here.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        TileFlow(spacing: 12) {
+                        TileFlow(spacing: 12, maxColumns: flowColumns) {
                             ForEach(favoriteFolders) { folder in
                                 Button { openFolder(folder) } label: {
                                     VStack(spacing: 7) {
@@ -66,6 +68,7 @@ struct StartPage: View {
                                 }
                                 .buttonStyle(TilePressStyle())
                                 .tileSpan(1)
+                                .accessibilityLabel(folder.isLocked ? "\(folder.name), locked folder" : "\(folder.name), folder")
                                 .dropDestination(for: String.self, isEnabled: store.bookmarks.isUnlocked(folder)) { items, _ in
                                     _ = store.bookmarks.drop(items, into: folder)
                                 }
@@ -93,7 +96,7 @@ struct StartPage: View {
                 if !frequent.isEmpty {
                     VStack(alignment: .leading, spacing: 14) {
                         sectionHeader("Frequently Visited")
-                        TileFlow(spacing: 12) {
+                        TileFlow(spacing: 12, maxColumns: flowColumns) {
                             ForEach(frequent) { entry in
                                 Button { open(entry.url) } label: {
                                     let host = entry.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 }
@@ -107,7 +110,13 @@ struct StartPage: View {
                                         store.showToast("Added to Favorites")
                                     } label: { Label("Add to Favorites", systemImage: "star") }
                                     Button { store.newTab(url: entry.url) } label: { Label("Open in New Tab", systemImage: "plus.square.on.square") }
-                                    Button(role: .destructive) { store.history.remove(entry) } label: { Label("Remove", systemImage: "trash") }
+                                    Button(role: .destructive) {
+                                        if let host = entry.url.host() {
+                                            store.history.removeAll(forHost: host)
+                                        } else {
+                                            store.history.remove(entry)
+                                        }
+                                    } label: { Label("Remove", systemImage: "trash") }
                                 }
                             }
                         }
@@ -132,7 +141,8 @@ struct StartPage: View {
                                                 .lineLimit(2)
                                                 .multilineTextAlignment(.leading)
                                                 .foregroundStyle(.primary)
-                                            Text(item.url.host()?.replacingOccurrences(of: "www.", with: "") ?? item.url.absoluteString)
+                                            let hostLabel = item.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? item.url.absoluteString
+                                            Text(hostLabel)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
@@ -540,9 +550,14 @@ extension View {
 
 struct TileFlow: Layout {
     var spacing: CGFloat = 12
-    private let columns = 4
+    var maxColumns: Int = 4
 
-    private func rows(_ subviews: Subviews) -> [[Int]] {
+    private func effectiveColumns(for width: CGFloat) -> Int {
+        let fit = Int((width + spacing) / (76 + spacing))
+        return max(2, min(maxColumns, fit))
+    }
+
+    private func rows(_ subviews: Subviews, columns: Int) -> [[Int]] {
         var result: [[Int]] = [[]]
         var used = 0
         for (i, sub) in subviews.enumerated() {
@@ -560,7 +575,7 @@ struct TileFlow: Layout {
         unit * CGFloat(span) + spacing * CGFloat(span - 1)
     }
 
-    private func rowHeight(_ row: [Int], unit: CGFloat, subviews: Subviews) -> CGFloat {
+    private func rowHeight(_ row: [Int], unit: CGFloat, columns: Int, subviews: Subviews) -> CGFloat {
         row.map { i in
             let span = min(subviews[i][TileSpanKey.self], columns)
             let w = itemWidth(for: span, unit: unit)
@@ -571,17 +586,19 @@ struct TileFlow: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width ?? 360
+        let columns = effectiveColumns(for: width)
         let unit = (width - spacing * CGFloat(columns - 1)) / CGFloat(columns)
-        let heights = rows(subviews).map { rowHeight($0, unit: unit, subviews: subviews) }
+        let heights = rows(subviews, columns: columns).map { rowHeight($0, unit: unit, columns: columns, subviews: subviews) }
         return CGSize(width: width, height: heights.reduce(0, +) + spacing * CGFloat(max(heights.count - 1, 0)))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let columns = effectiveColumns(for: bounds.width)
         let unit = (bounds.width - spacing * CGFloat(columns - 1)) / CGFloat(columns)
         var y = bounds.minY
-        for row in rows(subviews) {
+        for row in rows(subviews, columns: columns) {
             var x = bounds.minX
-            let h = rowHeight(row, unit: unit, subviews: subviews)
+            let h = rowHeight(row, unit: unit, columns: columns, subviews: subviews)
             for i in row {
                 let span = min(subviews[i][TileSpanKey.self], columns)
                 let w = itemWidth(for: span, unit: unit)

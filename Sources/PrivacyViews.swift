@@ -16,12 +16,14 @@ struct HistoryListContentView: View {
             $0.title.lowercased().contains(q) || $0.url.absoluteString.lowercased().contains(q)
         }
         let calendar = Calendar.current
-        var result: [(Date, [HistoryEntry])] = []
+        var order: [Date] = []
+        var buckets: [Date: [HistoryEntry]] = [:]
         for entry in filtered.prefix(1500) {
             let day = calendar.startOfDay(for: entry.date)
-            if result.last?.0 == day { result[result.count - 1].1.append(entry) } else { result.append((day, [entry])) }
+            if buckets[day] == nil { order.append(day) }
+            buckets[day, default: []].append(entry)
         }
-        return result.map { (day: $0.0, entries: $0.1) }
+        return order.map { (day: $0, entries: buckets[$0] ?? []) }
     }
 
     var body: some View {
@@ -138,6 +140,7 @@ struct SettingsView: View {
     @Environment(BrowserStore.self) private var store
     @Environment(ProfileManager.self) private var profiles
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var clearing = false
     @State private var resetting = false
     @State private var importingSafari = false
@@ -198,7 +201,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Tabs")
                 } footer: {
-                    Text("Pinned tabs are never closed automatically. Compact keeps navigation in a single bar; Bottom Bar and Top Address Bar add dedicated buttons for Share, Bookmarks, and Tabs.")
+                    Text("Pinned tabs are never closed automatically. Compact keeps navigation in a single bar; Bottom Bar and Top Address Bar add dedicated buttons for Share, Library, and Tabs.")
                 }
 
                 Section {
@@ -281,7 +284,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("Private tabs keep no history, cookies, or cache once closed. Net Shield blocks known tracker and ad domains inside Pane's web views and refreshes its list while the app is open. Tracker blocking also sends Global Privacy Control where supported.")
+                    Text("Private tabs keep no history, cookies, or cache once closed. Net Shield blocks known tracker and ad domains as you browse and refreshes its list while the app is open. Tracker blocking also sends Global Privacy Control where supported.")
                 }
 
                 Section {
@@ -291,15 +294,15 @@ struct SettingsView: View {
                             .disabled(settings.lockdown)
                         Toggle(isOn: $settings.lockdown) { Label("Lockdown Mode", systemImage: "lock.shield") }
                     }
-                    Toggle(isOn: Binding(get: { !settings.javaScriptEnabled }, set: { settings.javaScriptEnabled = !$0 })) {
-                        Label("Disable JavaScript", systemImage: "curlybraces")
+                    Toggle(isOn: $settings.javaScriptEnabled) {
+                        Label("Enable JavaScript", systemImage: "curlybraces")
                     }
                     Toggle(isOn: $settings.appLock) { Label("Require Face ID", systemImage: "faceid") }
                 } header: {
                     Text("Security")
                 } footer: {
                     Text(BrowserSettings.supportsSecurityModes
-                        ? "HTTPS‑Only warns before loading insecure pages. Enhanced Security turns off the JavaScript JIT. Lockdown Mode disables risky web features and may break some sites. Changes apply as pages load."
+                        ? "HTTPS‑Only warns before loading insecure pages. Enhanced Security adds extra protection against web attacks while keeping most sites working. Lockdown Mode disables risky web features and may break some sites. Changes apply as pages load."
                         : "HTTPS‑Only warns before loading insecure pages. Changes apply as pages load.")
                 }
 
@@ -380,10 +383,26 @@ struct SettingsView: View {
                     Task { await store.resetEverything() }
                 }
             } message: {
-                Text("This deletes all tabs, history, cookies and website data, downloads, extensions, and settings. Bookmarks return to Apple, Wikipedia, and Hacker News. Synced downloads and bookmarks are also removed from iCloud. This can't be undone.")
+                Text("This deletes all tabs, tab groups, history, reading list, blocked elements, cookies and website data, downloads, extensions, and settings. Bookmarks return to Apple, Wikipedia, and Hacker News. Synced downloads and bookmarks are also removed from iCloud. This can't be undone.")
             }
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
+        .overlay(alignment: .top) {
+            if let toast = store.toast {
+                Text(toast)
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .glassEffect(.regular, in: .capsule)
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? .default : .spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .onChange(of: store.toast) { _, newValue in
+            if let newValue { UIAccessibility.post(notification: .announcement, argument: newValue) }
+        }
     }
 
     private func verifyAppLock() async {

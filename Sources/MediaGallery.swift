@@ -26,7 +26,7 @@ private actor MediaGate {
     init(limit: Int) { self.limit = limit }
 
     func withSlot<T: Sendable>(_ work: @Sendable () async -> T) async -> T {
-        if running >= limit {
+        while running >= limit {
             await withCheckedContinuation { waiters.append($0) }
         }
         running += 1
@@ -54,6 +54,9 @@ nonisolated enum MediaLoader {
         for size in [120, 160, 480] {
             images.removeObject(forKey: "thumb:\(url.path)#\(size)" as NSString)
         }
+        for maxPixel in [480, 3200] {
+            images.removeObject(forKey: "\(url.absoluteString)#\(maxPixel)" as NSString)
+        }
         images.removeObject(forKey: "frame:\(url.absoluteString)" as NSString)
         durations.removeObject(forKey: url.absoluteString as NSString)
         fileInfos.removeObject(forKey: url.path as NSString)
@@ -69,7 +72,9 @@ nonisolated enum MediaLoader {
 
     static func cachedFileInfo(for url: URL) -> (size: String?, date: String?)? {
         guard let hit = fileInfos.object(forKey: url.path as NSString), hit.count == 2 else { return nil }
-        return (hit[0] as? String, hit[1] as? String)
+        let size = hit[0] as? String
+        let created = hit[1] as? Date
+        return (size, created?.formatted(.relative(presentation: .named)))
     }
 
     private static func imageCost(_ image: UIImage) -> Int {
@@ -140,9 +145,9 @@ nonisolated enum MediaLoader {
         }
     }
 
-    @concurrent static func videoFrame(at url: URL, referer: URL?) async -> UIImage? {
+    @concurrent static func videoFrame(at url: URL, referer: URL?, cacheInMemory: Bool = true) async -> UIImage? {
         let key = "frame:\(url.absoluteString)" as NSString
-        if let hit = images.object(forKey: key) { return hit }
+        if cacheInMemory, let hit = images.object(forKey: key) { return hit }
         var options: [String: Any]?
         if let referer { options = ["AVURLAssetHTTPHeaderFieldsKey": ["Referer": referer.absoluteString]] }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url, options: options))
@@ -150,11 +155,11 @@ nonisolated enum MediaLoader {
         generator.maximumSize = CGSize(width: 480, height: 480)
         guard let result = try? await generator.image(at: CMTime(seconds: 1, preferredTimescale: 600)) else { return nil }
         let image = UIImage(cgImage: result.image)
-        images.setObject(image, forKey: key, cost: imageCost(image))
+        if cacheInMemory { images.setObject(image, forKey: key, cost: imageCost(image)) }
         return image
     }
 
-    @concurrent static func preparePlayerItem(url: URL, isLocal: Bool, referer: URL?, isPrivate: Bool = false, cookieHeader: String? = nil, userAgent: String? = nil) async -> AVPlayerItem {
+    @concurrent static func preparePlayerItem(url: URL, isLocal: Bool, referer: URL?, isPrivate: Bool = false, cookieHeader: String? = nil, userAgent: String? = nil) async -> AVPlayerItem? {
         let asset: AVURLAsset
         var localPlayback = isLocal
         if isLocal {
@@ -171,7 +176,12 @@ nonisolated enum MediaLoader {
             let options: [String: Any]? = headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
             asset = AVURLAsset(url: url, options: options)
         }
-        _ = try? await asset.load(.isPlayable, .duration)
+        do {
+            let (isPlayable, _) = try await asset.load(.isPlayable, .duration)
+            if !isPlayable && !StreamDownloader.isPlaylist(url) { return nil }
+        } catch {
+            if isLocal { return nil }
+        }
         let item = AVPlayerItem(asset: asset)
         if localPlayback { item.preferredForwardBufferDuration = 5 }
         return item
@@ -195,13 +205,15 @@ nonisolated enum MediaLoader {
     @concurrent static func fileInfo(for url: URL) async -> (size: String?, date: String?) {
         let key = url.path as NSString
         if let hit = fileInfos.object(forKey: key), hit.count == 2 {
-            return (hit[0] as? String, hit[1] as? String)
+            let size = hit[0] as? String
+            let created = hit[1] as? Date
+            return (size, created?.formatted(.relative(presentation: .named)))
         }
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
         let size = values?.fileSize.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
-        let date = values?.creationDate?.formatted(.relative(presentation: .named))
-        fileInfos.setObject([size ?? NSNull(), date ?? NSNull()] as NSArray, forKey: key)
-        return (size, date)
+        let created = values?.creationDate
+        fileInfos.setObject([size ?? NSNull(), created ?? NSNull()] as NSArray, forKey: key)
+        return (size, created?.formatted(.relative(presentation: .named)))
     }
 
     static func format(duration: Double) -> String {
@@ -244,6 +256,7 @@ struct RemoteThumb: View {
     let url: URL?
     var referer: URL?
     var isVideo = false
+    var isPrivate = false
     @State private var image: UIImage?
     @State private var loadedURL: URL?
 
@@ -262,7 +275,9 @@ struct RemoteThumb: View {
                 loadedURL = url
                 image = nil
                 guard let url else { return }
-                let next = isVideo ? await MediaLoader.videoFrame(at: url, referer: referer) : await MediaLoader.image(at: url, referer: referer, maxPixel: 480)
+                let next = isVideo
+                    ? await MediaLoader.videoFrame(at: url, referer: referer, cacheInMemory: !isPrivate)
+                    : await MediaLoader.image(at: url, referer: referer, maxPixel: 480, cacheToDisk: !isPrivate)
                 if loadedURL == url { image = next }
             }
     }
@@ -285,6 +300,7 @@ struct DurationBadge: View {
         .padding(.vertical, 3)
         .background(.black.opacity(0.55), in: .capsule)
         .padding(5)
+        .accessibilityHidden(true)
         .task(id: url) {
             loadedURL = url
             if let cached = MediaLoader.cachedDuration(of: url) {
@@ -301,12 +317,14 @@ struct DurationBadge: View {
 struct MediaViewer: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var items: [ViewerItem]
     @State private var index: Int
     @State private var chrome = true
     @State private var dismissDrag: CGFloat = 0
     @State private var priorAudioCategory: AVAudioSession.Category?
     @State private var activePiP = false
+    @State private var deletingItem: ViewerItem?
     let referer: URL?
     var onDownload: ((ViewerItem) -> Void)?
     var onDelete: ((ViewerItem) -> Void)?
@@ -336,15 +354,29 @@ struct MediaViewer: View {
                     .glassEffect(.regular, in: .capsule)
                     .padding(.top, 58)
                     .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.smooth(duration: 0.2), value: chrome)
-        .animation(.spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .animation(reduceMotion ? .default : .smooth(duration: 0.2), value: chrome)
+        .animation(reduceMotion ? .default : .spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .onChange(of: store.toast) { _, newValue in
+            if let newValue { UIAccessibility.post(notification: .announcement, argument: newValue) }
+        }
         .statusBarHidden(!isVideo && !chrome)
         .environment(\.colorScheme, .dark)
         .sensoryFeedback(.selection, trigger: index)
         .onChange(of: index) { _, _ in dismissDrag = 0 }
+        .confirmationDialog("Delete \(deletingItem?.title ?? "item")?", isPresented: Binding(
+            get: { deletingItem != nil },
+            set: { if !$0 { deletingItem = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                if let item = deletingItem {
+                    deletingItem = nil
+                    delete(item)
+                }
+            }
+        }
         .alert("Already Downloaded", isPresented: Binding(
             get: { !store.downloads.duplicatePrompts.isEmpty },
             set: { if !$0 && !store.downloads.duplicatePrompts.isEmpty { store.downloads.resolveDuplicate(download: false) } }
@@ -417,7 +449,7 @@ struct MediaViewer: View {
                     Button { Share.present([current.url]) } label: { Label("Share", systemImage: "square.and.arrow.up") }
                     if current.isLocal {
                         Button { saveToPhotos(current) } label: { Label("Save to Photos", systemImage: "photo.badge.plus") }
-                        Button(role: .destructive) { delete(current) } label: { Label("Delete", systemImage: "trash") }
+                        Button(role: .destructive) { deletingItem = current } label: { Label("Delete", systemImage: "trash") }
                     } else {
                         Button { onDownload?(current) } label: { Label("Download", systemImage: "arrow.down.to.line") }
                         Button { UIPasteboard.general.url = current.url } label: { Label("Copy Address", systemImage: "doc.on.doc") }
@@ -453,12 +485,15 @@ struct MediaViewer: View {
 
 private struct ZoomableImage: View {
     @Environment(BrowserStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: ViewerItem
     let referer: URL?
     @Binding var dismissDrag: CGFloat
     let onTap: () -> Void
     let onDismiss: () -> Void
     @State private var image: UIImage?
+    @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -473,6 +508,17 @@ private struct ZoomableImage: View {
                         .scaledToFit()
                         .scaleEffect(scale)
                         .offset(x: offset.width, y: offset.height + (scale == 1 ? dismissDrag : 0))
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(.isImage)
+                } else if loadFailed {
+                    ContentUnavailableView {
+                        Label("Couldn’t Load Image", systemImage: "photo")
+                    } description: {
+                        Text(item.title)
+                    } actions: {
+                        Button("Try Again") { reloadToken &+= 1 }
+                            .buttonStyle(.bordered)
+                    }
                 } else {
                     ProgressView().tint(.white)
                 }
@@ -485,11 +531,15 @@ private struct ZoomableImage: View {
             .onTapGesture(count: 2) { toggleZoom() }
             .onTapGesture { onTap() }
         }
-        .task(id: item.url) {
+        .task(id: "\(item.url.absoluteString)#\(reloadToken)") {
             image = nil
+            loadFailed = false
             scale = 1; lastScale = 1; offset = .zero; lastOffset = .zero
             let isPrivate = store.activeTab?.isPrivate ?? store.privateMode
-            image = await MediaLoader.image(at: item.url, referer: referer, maxPixel: 3200, cacheToDisk: !isPrivate)
+            let loaded = await MediaLoader.image(at: item.url, referer: referer, maxPixel: 3200, cacheToDisk: !isPrivate)
+            guard !Task.isCancelled else { return }
+            image = loaded
+            loadFailed = loaded == nil
         }
     }
 
@@ -499,7 +549,7 @@ private struct ZoomableImage: View {
     }
 
     private func toggleZoom() {
-        withAnimation(.smooth(duration: 0.3)) {
+        withAnimation(reduceMotion ? .default : .smooth(duration: 0.3)) {
             if scale > 1 { scale = 1; lastScale = 1; offset = .zero; lastOffset = .zero } else { scale = 2.5; lastScale = 2.5 }
         }
     }
@@ -508,7 +558,7 @@ private struct ZoomableImage: View {
         MagnifyGesture()
             .onChanged { scale = min(max(lastScale * $0.magnification, 0.8), 6) }
             .onEnded { _ in
-                withAnimation(.smooth(duration: 0.25)) {
+                withAnimation(reduceMotion ? .default : .smooth(duration: 0.25)) {
                     if scale < 1.05 { scale = 1; offset = .zero; lastOffset = .zero } else { offset = clamp(offset, in: size) }
                 }
                 lastScale = scale
@@ -531,7 +581,7 @@ private struct ZoomableImage: View {
                 } else if abs(dismissDrag) > 110 || abs(value.predictedEndTranslation.height) > 360 && abs(dismissDrag) > 40 {
                     onDismiss()
                 } else {
-                    withAnimation(.spring(duration: 0.35, bounce: 0.15)) { dismissDrag = 0 }
+                    withAnimation(reduceMotion ? .default : .spring(duration: 0.35, bounce: 0.15)) { dismissDrag = 0 }
                 }
             }
     }
@@ -602,6 +652,8 @@ private struct VideoPage: View {
     let referer: URL?
     var onPiPChanged: (Bool) -> Void = { _ in }
     @State private var player: AVPlayer?
+    @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var detached = false
     @State private var resumeAfterSwap = false
     @State private var isPiPActive = false
@@ -614,14 +666,24 @@ private struct VideoPage: View {
                     isPiPActive = pip
                     onPiPChanged(pip)
                 }
+            } else if loadFailed {
+                ContentUnavailableView {
+                    Label("Couldn’t Play Video", systemImage: "video.slash")
+                } description: {
+                    Text(item.title)
+                } actions: {
+                    Button("Try Again") { reloadToken &+= 1 }
+                        .buttonStyle(.bordered)
+                }
             } else {
                 ProgressView().tint(.white)
             }
         }
         .ignoresSafeArea()
-        .task(id: "\(item.url.absoluteString)#\(active)") {
+        .task(id: "\(item.url.absoluteString)#\(active)#\(reloadToken)") {
             if active {
                 if player == nil {
+                    loadFailed = false
                     let isPrivate = store.activeTab?.isPrivate ?? store.privateMode
                     var cookieHeader: String?
                     var userAgent: String?
@@ -630,7 +692,10 @@ private struct VideoPage: View {
                         cookieHeader = req.value(forHTTPHeaderField: "Cookie")
                         userAgent = req.value(forHTTPHeaderField: "User-Agent")
                     }
-                    let playerItem = await MediaLoader.preparePlayerItem(url: item.url, isLocal: item.isLocal, referer: referer, isPrivate: isPrivate, cookieHeader: cookieHeader, userAgent: userAgent)
+                    guard let playerItem = await MediaLoader.preparePlayerItem(url: item.url, isLocal: item.isLocal, referer: referer, isPrivate: isPrivate, cookieHeader: cookieHeader, userAgent: userAgent) else {
+                        if !Task.isCancelled { loadFailed = true }
+                        return
+                    }
                     guard !Task.isCancelled else { return }
                     let created = AVPlayer(playerItem: playerItem)
                     if item.isLocal { created.automaticallyWaitsToMinimizeStalling = false }

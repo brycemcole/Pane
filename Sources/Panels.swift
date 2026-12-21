@@ -280,7 +280,7 @@ struct ActiveDownloadRow: View {
         switch item.state {
         case .running where item.isStream: return "Stream · \(item.progress.formatted(.percent.precision(.fractionLength(0))))"
         case .running where item.receivedBytes == 0: return item.totalBytes > 0 ? "Starting · \(Self.byteFormatter.string(fromByteCount: item.totalBytes))" : "Starting…"
-        case .running: return item.segments > 1 ? "\(sizes) · \(item.segments) connections" : sizes
+        case .running: return sizes
         case .paused: return "Paused · \(sizes)"
         case .failed(let reason): return reason == "Interrupted" ? "Interrupted · tap to resume" : reason
         case .finished: return "Done"
