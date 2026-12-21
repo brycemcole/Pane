@@ -15,7 +15,11 @@ targets:
   Pane:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - path: Sources
+        excludes:
+          - BrowserTabs.icon
+          - PaneGlass.icon
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane
