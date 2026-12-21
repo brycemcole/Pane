@@ -170,7 +170,57 @@ private nonisolated enum SyncFiles {
             try data.decompressed(using: .lzfse).write(to: target, options: protection)
         } else {
             try FileManager.default.copyItem(at: asset, to: target)
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: target.path)
         }
+    }
+}
+
+nonisolated enum PaneCloudMerge {
+    static func mergeJSON(area: String, localData: Data, remoteData: Data, preferRemote: Bool) -> Data? {
+        switch area {
+        case "bookmarks", "bookmarkFolders":
+            guard let localItems = extractVersionedItems(from: localData),
+                  let remoteItems = extractVersionedItems(from: remoteData) else { return nil }
+            let primary = preferRemote ? remoteItems : localItems
+            let secondary = preferRemote ? localItems : remoteItems
+            var merged = primary
+            var seenIDs = Set(primary.compactMap { $0["id"] as? String })
+            for item in secondary {
+                if let id = item["id"] as? String {
+                    if seenIDs.insert(id).inserted {
+                        merged.append(item)
+                    }
+                } else {
+                    merged.append(item)
+                }
+            }
+            let payload: [String: Any] = ["version": 1, "items": merged]
+            return try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+
+        case "downloadRecords":
+            guard let localDict = (try? JSONSerialization.jsonObject(with: localData)) as? [String: Any],
+                  let remoteDict = (try? JSONSerialization.jsonObject(with: remoteData)) as? [String: Any] else { return nil }
+            var merged = preferRemote ? localDict : remoteDict
+            let winning = preferRemote ? remoteDict : localDict
+            for (key, value) in winning {
+                merged[key] = value
+            }
+            return try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])
+
+        default:
+            return nil
+        }
+    }
+
+    private static func extractVersionedItems(from data: Data) -> [[String: Any]]? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        if let dict = obj as? [String: Any], let items = dict["items"] as? [[String: Any]] {
+            return items
+        }
+        if let items = obj as? [[String: Any]] {
+            return items
+        }
+        return nil
     }
 }
 
@@ -261,14 +311,14 @@ final class PaneCloudSync {
             local[$0]?.fingerprint != journal.entries[$0]?.local || manifest.entries[$0] != journal.entries[$0]?.remote
         }) else { return true }
 
-        let workspace = Paths.baseSupport.deletingLastPathComponent().appending(path: "PaneCloudStaging", directoryHint: .isDirectory)
+        let workspace = Paths.baseSupport.deletingLastPathComponent().appending(path: "PaneCloudStaging-\(UUID().uuidString)", directoryHint: .isDirectory)
         try await SyncFiles.resetWorkspace(at: workspace)
         defer { Task.detached(priority: .utility) { await SyncFiles.remove(workspace) } }
 
         for path in work {
             try Task.checkCancellation()
-            guard !profiles.browser.isResettingLibrary else { return false }
-            let value = local[path]
+            guard !profiles.isSwitching, !profiles.browser.isResettingLibrary else { return false }
+            var value = local[path]
             let remote = manifest.entries[path]
             let prior = journal.entries[path]
             let localChanged = value?.fingerprint != prior?.local
@@ -277,15 +327,38 @@ final class PaneCloudSync {
 
             let payload = workspace.appending(path: "asset-\(UUID().uuidString)")
             defer { Task.detached(priority: .utility) { await SyncFiles.remove(payload) } }
-            if localChanged, value != nil || !remoteChanged {
-                guard try current(path, profiles)?.fingerprint == value?.fingerprint else { return false }
+
+            let isMergeableJSON = path.area == .bookmarks || path.area == .bookmarkFolders || path.area == .downloadRecords
+            let shouldPullFreshRemote = prior == nil && remote != nil && !isMergeableJSON
+
+            if localChanged, value != nil || !remoteChanged, !shouldPullFreshRemote {
+                if remoteChanged, isMergeableJSON, let remote, !remote.directory, case .file(let localFile, _, _) = value {
+                    let remotePayload = workspace.appending(path: "remote-\(UUID().uuidString)")
+                    defer { Task.detached(priority: .utility) { await SyncFiles.remove(remotePayload) } }
+                    let record = try await database.record(for: recordID(remote.id))
+                    guard let url = (record["payload"] as? CKAsset)?.fileURL else { throw SyncError.invalidData }
+                    try await SyncFiles.restore(url, compressed: remote.compressed, at: remotePayload)
+                    try Task.checkCancellation()
+                    guard !profiles.isSwitching, !profiles.browser.isResettingLibrary,
+                          try current(path, profiles)?.fingerprint == value?.fingerprint else { return false }
+                    if let localData = try? Data(contentsOf: localFile),
+                       let remoteData = try? Data(contentsOf: remotePayload),
+                       let merged = PaneCloudMerge.mergeJSON(area: path.area.rawValue, localData: localData, remoteData: remoteData, preferRemote: prior == nil) {
+                        try merged.write(to: localFile, options: SyncFiles.protection)
+                        reloadStoreIfActive(for: path, profiles: profiles)
+                        value = try current(path, profiles)
+                    }
+                }
+                guard !profiles.isSwitching, !profiles.browser.isResettingLibrary,
+                      try current(path, profiles)?.fingerprint == value?.fingerprint else { return false }
                 let next: SyncVersion?
                 var records: [CKRecord] = []
                 if let value {
                     let id = UUID()
                     let directory = value.fingerprint == "directory"
                     let compressed = try await SyncFiles.stage(value, at: payload)
-                    guard try current(path, profiles)?.fingerprint == value.fingerprint else { return false }
+                    guard !profiles.isSwitching, !profiles.browser.isResettingLibrary,
+                          try current(path, profiles)?.fingerprint == value.fingerprint else { return false }
                     next = SyncVersion(id: id, directory: directory, compressed: compressed)
                     if !directory {
                         let record = CKRecord(recordType: "PaneFile", recordID: recordID(id))
@@ -314,7 +387,7 @@ final class PaneCloudSync {
                     try await SyncFiles.restore(url, compressed: remote.compressed, at: payload)
                 }
                 try Task.checkCancellation()
-                guard !profiles.browser.isResettingLibrary,
+                guard !profiles.isSwitching, !profiles.browser.isResettingLibrary,
                       try current(path, profiles)?.fingerprint == value?.fingerprint else { return false }
                 try apply(remote, from: payload, path: path, profiles: profiles)
                 let installed = try current(path, profiles)
@@ -323,6 +396,16 @@ final class PaneCloudSync {
             try saveJournal(journal)
         }
         return true
+    }
+
+    private func reloadStoreIfActive(for path: SyncPath, profiles: ProfileManager) {
+        guard path.profileID == profiles.current.id else { return }
+        switch path.area {
+        case .bookmarks, .bookmarkFolders: profiles.browser.bookmarks.reload()
+        case .downloadRecords: profiles.browser.downloads.reloadRecords()
+        case .downloads, .lockedDownloads: profiles.browser.downloads.refresh()
+        case .profile: break
+        }
     }
 
     private func recordID(_ id: UUID) -> CKRecord.ID {
@@ -363,7 +446,10 @@ final class PaneCloudSync {
 
     private func apply(_ remote: SyncVersion?, from payload: URL, path: SyncPath, profiles: ProfileManager) throws {
         if path.area == .profile {
-            guard remote != nil else { return }
+            guard remote != nil else {
+                profiles.removeCloudProfile(id: path.profileID)
+                return
+            }
             let profile = try JSONDecoder().decode(SyncedProfile.self, from: Data(contentsOf: payload))
             guard profile.profile.id == path.profileID else { throw SyncError.invalidData }
             try profiles.restoreCloudProfile(profile)
@@ -415,12 +501,6 @@ final class PaneCloudSync {
                 try fm.removeItem(at: file)
             }
         }
-        guard path.profileID == profiles.current.id else { return }
-        switch path.area {
-        case .bookmarks, .bookmarkFolders: profiles.browser.bookmarks.reload()
-        case .downloadRecords: profiles.browser.downloads.reloadRecords()
-        case .downloads, .lockedDownloads: profiles.browser.downloads.refresh()
-        case .profile: break
-        }
+        reloadStoreIfActive(for: path, profiles: profiles)
     }
 }

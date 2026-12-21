@@ -16,7 +16,7 @@ struct PaneApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if profiles.locked {
+                if profiles.locked || (profiles.current.locked && scenePhase != .active) {
                     ProfileLockView()
                 } else {
                     BrowserView()
@@ -30,7 +30,9 @@ struct PaneApp: App {
                 if scenePhase == .active { await profiles.cloud.whileActive(profiles) }
             }
             .onChange(of: scenePhase) { _, phase in
-                profiles.browser.scenePhaseChanged(phase)
+                if !profiles.locked {
+                    profiles.browser.scenePhaseChanged(phase)
+                }
                 if phase == .background { profiles.lock() }
             }
             .onOpenURL { url in
@@ -43,6 +45,7 @@ struct PaneApp: App {
             }
             .onChange(of: profiles.locked) { _, isLocked in
                 if !isLocked {
+                    profiles.browser.activateIfNeeded()
                     profiles.browser.scenePhaseChanged(.active)
                     profiles.drainPendingURL()
                 }

@@ -2,7 +2,7 @@ import Foundation
 import LocalAuthentication
 import Observation
 
-enum TileSize: String, Codable, CaseIterable {
+nonisolated enum TileSize: String, Codable, CaseIterable, Sendable {
     case compact, medium, wide
 
     var span: Int {
@@ -30,7 +30,7 @@ enum TileSize: String, Codable, CaseIterable {
     }
 }
 
-struct Bookmark: Codable, Identifiable, Hashable {
+nonisolated struct Bookmark: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var title: String
     var url: URL
@@ -59,20 +59,20 @@ struct Bookmark: Codable, Identifiable, Hashable {
     }
 }
 
-struct BookmarkFolder: Codable, Identifiable, Hashable {
+nonisolated struct BookmarkFolder: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var name: String
     var isFavorite: Bool
     var isLocked = false
 }
 
-private struct BookmarksData: Codable {
+private nonisolated struct BookmarksData: Codable, Sendable {
     static let currentVersion = 1
     let version: Int
     let items: [Bookmark]
 }
 
-private struct BookmarkFoldersData: Codable {
+private nonisolated struct BookmarkFoldersData: Codable, Sendable {
     static let currentVersion = 1
     let version: Int
     let items: [BookmarkFolder]
@@ -90,36 +90,87 @@ final class BookmarkStore {
     private(set) var items: [Bookmark] = []
     private(set) var folders: [BookmarkFolder] = []
     private var unlocked: Set<UUID> = []
+    @ObservationIgnored private var folderByID: [UUID: BookmarkFolder] = [:]
+    @ObservationIgnored private var protectedHosts: Set<String> = []
+    @ObservationIgnored private var protectedURLs: Set<URL> = []
+    @ObservationIgnored private var hiddenHosts: Set<String> = []
+    @ObservationIgnored private var hiddenURLs: Set<URL> = []
     @ObservationIgnored private let file = Paths.support.appending(path: "bookmarks.json")
     @ObservationIgnored private let folderFile = Paths.support.appending(path: "bookmark-folders.json")
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.bryce.pane.bookmarks", qos: .utility)
 
     init() {
         reload()
     }
 
-    func reload() {
-        let previousFolders = folders
-        folders = []
-        if let data = try? Data(contentsOf: folderFile) {
-            if let versioned = try? JSONDecoder().decode(BookmarkFoldersData.self, from: data) {
-                folders = versioned.items
-            } else if let legacy = try? JSONDecoder().decode([BookmarkFolder].self, from: data) {
-                folders = legacy
+    private func backupCorruptFile(_ url: URL) {
+        let stamp = Int(Date.now.timeIntervalSince1970)
+        let base = url.deletingPathExtension().lastPathComponent
+        let backup = url.deletingLastPathComponent().appending(path: "\(base).corrupt-\(stamp).json")
+        try? FileManager.default.copyItem(at: url, to: backup)
+    }
+
+    private func rebuildVisibilityCache() {
+        folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        var nextProtectedHosts: Set<String> = []
+        var nextProtectedURLs: Set<URL> = []
+        var nextHiddenHosts: Set<String> = []
+        var nextHiddenURLs: Set<URL> = []
+        for item in items {
+            guard let id = item.folderID else { continue }
+            let folder = folderByID[id]
+            let locked = folder?.isLocked == true
+            let hidden = folder.map { !isUnlocked($0) } ?? true
+            if locked {
+                if let host = Self.host(of: item.url) { nextProtectedHosts.insert(host) }
+                nextProtectedURLs.insert(item.url)
+            }
+            if hidden {
+                if let host = Self.host(of: item.url) { nextHiddenHosts.insert(host) }
+                nextHiddenURLs.insert(item.url)
             }
         }
+        protectedHosts = nextProtectedHosts
+        protectedURLs = nextProtectedURLs
+        hiddenHosts = nextHiddenHosts
+        hiddenURLs = nextHiddenURLs
+    }
+
+    func reload() {
+        let previousFolders = folders
+        var nextFolders: [BookmarkFolder] = []
+        if let data = try? Data(contentsOf: folderFile) {
+            if let versioned = try? JSONDecoder().decode(BookmarkFoldersData.self, from: data) {
+                nextFolders = versioned.items
+            } else if let legacy = try? JSONDecoder().decode([BookmarkFolder].self, from: data) {
+                nextFolders = legacy
+            } else if !data.isEmpty {
+                backupCorruptFile(folderFile)
+                nextFolders = previousFolders
+            }
+        }
+        folders = nextFolders
+
         if let data = try? Data(contentsOf: file) {
             if let versioned = try? JSONDecoder().decode(BookmarksData.self, from: data) {
                 items = versioned.items
             } else if let legacy = try? JSONDecoder().decode([Bookmark].self, from: data) {
                 items = legacy
             } else {
+                if !data.isEmpty { backupCorruptFile(file) }
                 items = Self.defaultItems
             }
         } else {
             items = Self.defaultItems
         }
-        FeedStorage.prune(in: file.deletingLastPathComponent(), keeping: favorites)
-        if previousFolders != folders { lockAll() }
+
+        if previousFolders != folders { unlocked.removeAll() }
+        rebuildVisibilityCache()
+        let keepFeedIDs = Set(favorites.filter { $0.feed != nil }.map { $0.id.uuidString })
+        let supportDir = file.deletingLastPathComponent()
+        ioQueue.async {
+            FeedStorage.prune(in: supportDir, keepingFeedIDs: keepFeedIDs)
+        }
     }
 
     static var defaultItems: [Bookmark] {
@@ -134,6 +185,7 @@ final class BookmarkStore {
         items = Self.defaultItems
         folders = []
         unlocked = []
+        rebuildVisibilityCache()
     }
 
     var favorites: [Bookmark] { items.filter { $0.isFavorite && $0.folderID == nil } }
@@ -149,7 +201,7 @@ final class BookmarkStore {
 
     private func isHidden(_ bookmark: Bookmark) -> Bool {
         guard let id = bookmark.folderID else { return false }
-        guard let folder = folders.first(where: { $0.id == id }) else { return true }
+        guard let folder = folderByID[id] else { return true }
         return !isUnlocked(folder)
     }
 
@@ -161,46 +213,37 @@ final class BookmarkStore {
         return host
     }
 
-    private func folder(for bookmark: Bookmark) -> BookmarkFolder? {
-        bookmark.folderID.flatMap { id in folders.first { $0.id == id } }
-    }
-
-    private func isLockedFolderItem(_ bookmark: Bookmark) -> Bool {
-        folder(for: bookmark)?.isLocked == true
-    }
-
     func isProtected(_ url: URL) -> Bool {
-        let host = Self.host(of: url)
-        return items.contains { item in
-            guard isLockedFolderItem(item) else { return false }
-            if let host, Self.host(of: item.url) == host { return true }
-            return item.url == url
-        }
+        if protectedURLs.contains(url) { return true }
+        guard let host = Self.host(of: url) else { return false }
+        return protectedHosts.contains(host)
     }
 
     func isHiddenInSearch(_ url: URL) -> Bool {
-        let host = Self.host(of: url)
-        return items.contains { item in
-            guard isHidden(item) else { return false }
-            if let host, Self.host(of: item.url) == host { return true }
-            return item.url == url
-        }
+        if hiddenURLs.contains(url) { return true }
+        guard let host = Self.host(of: url) else { return false }
+        return hiddenHosts.contains(host)
     }
 
     func unlock(_ folder: BookmarkFolder) async -> Bool {
         if isUnlocked(folder) { return true }
         guard await authenticate(reason: "Unlock \(folder.name)") else { return false }
         unlocked.insert(folder.id)
+        rebuildVisibilityCache()
         return true
     }
 
-    func lockAll() { unlocked.removeAll() }
+    func lockAll() {
+        unlocked.removeAll()
+        rebuildVisibilityCache()
+    }
 
     @discardableResult
     func addFolder(name: String, favorite: Bool, locked: Bool) -> BookmarkFolder {
         let folder = BookmarkFolder(name: name, isFavorite: favorite, isLocked: locked)
         folders.append(folder)
         if locked { unlocked.insert(folder.id) }
+        rebuildVisibilityCache()
         saveFolders()
         return folder
     }
@@ -208,6 +251,7 @@ final class BookmarkStore {
     func renameFolder(_ folder: BookmarkFolder, to name: String) {
         guard let index = folders.firstIndex(where: { $0.id == folder.id }) else { return }
         folders[index].name = name
+        rebuildVisibilityCache()
         saveFolders()
     }
 
@@ -216,6 +260,7 @@ final class BookmarkStore {
         guard let index = folders.firstIndex(where: { $0.id == folder.id }) else { return }
         folders[index].isLocked = locked
         if locked { unlocked.remove(folder.id) }
+        rebuildVisibilityCache()
         saveFolders()
     }
 
@@ -224,6 +269,7 @@ final class BookmarkStore {
         items.removeAll { $0.folderID == folder.id }
         folders.removeAll { $0.id == folder.id }
         unlocked.remove(folder.id)
+        rebuildVisibilityCache()
         save()
         saveFolders()
     }
@@ -232,6 +278,7 @@ final class BookmarkStore {
         guard let index = items.firstIndex(where: { $0.id == bookmark.id }) else { return }
         items[index].folderID = folder?.id
         if let folder { items[index].isFavorite = folder.isFavorite }
+        rebuildVisibilityCache()
         save()
     }
 
@@ -241,11 +288,13 @@ final class BookmarkStore {
             if let folder { items[index].isFavorite = folder.isFavorite }
             else if let favorite { items[index].isFavorite = favorite }
         }
+        rebuildVisibilityCache()
         save()
     }
 
     func remove(ids: Set<UUID>) {
         items.removeAll { ids.contains($0.id) }
+        rebuildVisibilityCache()
         save()
     }
 
@@ -259,8 +308,11 @@ final class BookmarkStore {
 
     private func saveFolders() {
         let versioned = BookmarkFoldersData(version: BookmarkFoldersData.currentVersion, items: folders)
-        if let data = try? JSONEncoder().encode(versioned) {
-            safeWrite(data, to: folderFile)
+        let target = folderFile
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(versioned) {
+                safeWrite(data, to: target)
+            }
         }
     }
 
@@ -293,18 +345,21 @@ final class BookmarkStore {
         } else {
             items.append(Bookmark(title: title.isEmpty ? (url.host() ?? url.absoluteString) : title, url: url, isFavorite: favorite))
         }
+        rebuildVisibilityCache()
         save()
     }
 
     func setFavorite(_ bookmark: Bookmark, _ favorite: Bool) {
-        guard let index = items.firstIndex(of: bookmark) else { return }
+        guard let index = items.firstIndex(where: { $0.id == bookmark.id }) else { return }
         items[index].isFavorite = favorite
         items[index].folderID = nil
+        rebuildVisibilityCache()
         save()
     }
 
     func remove(_ bookmark: Bookmark) {
         items.removeAll { $0.id == bookmark.id }
+        rebuildVisibilityCache()
         save()
     }
 
@@ -324,6 +379,7 @@ final class BookmarkStore {
             item.feed = mode
             items.append(item)
         }
+        rebuildVisibilityCache()
         save()
     }
 
@@ -334,7 +390,7 @@ final class BookmarkStore {
     }
 
     func rename(_ bookmark: Bookmark, to title: String) {
-        guard let index = items.firstIndex(of: bookmark) else { return }
+        guard let index = items.firstIndex(where: { $0.id == bookmark.id }) else { return }
         items[index].title = title
         save()
     }
@@ -376,6 +432,7 @@ final class BookmarkStore {
             ))
             added += 1
         }
+        if foldersChanged || added > 0 { rebuildVisibilityCache() }
         if foldersChanged { saveFolders() }
         if added > 0 { save() }
         return added
@@ -383,9 +440,14 @@ final class BookmarkStore {
 
     private func save() {
         let versioned = BookmarksData(version: BookmarksData.currentVersion, items: items)
-        if let data = try? JSONEncoder().encode(versioned) {
-            safeWrite(data, to: file)
-            FeedStorage.prune(in: file.deletingLastPathComponent(), keeping: favorites)
+        let target = file
+        let supportDir = file.deletingLastPathComponent()
+        let keepFeedIDs = Set(favorites.filter { $0.feed != nil }.map { $0.id.uuidString })
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(versioned) {
+                safeWrite(data, to: target)
+                FeedStorage.prune(in: supportDir, keepingFeedIDs: keepFeedIDs)
+            }
         }
     }
 }

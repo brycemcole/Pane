@@ -8,6 +8,23 @@ nonisolated enum ZipArchive {
 
     static let maxEntrySize = 64 * 1024 * 1024
     static let maxTotalSize = 256 * 1024 * 1024
+    static let maxEntryCount = 4_096
+
+    private static let crc32Table: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
 
     static func extract(_ data: Data, to destination: URL) throws {
         try data.withUnsafeBytes { raw in
@@ -15,6 +32,12 @@ nonisolated enum ZipArchive {
             let countBytes = raw.count
             func u16(_ o: Int) -> Int { Int(base[o]) | Int(base[o + 1]) << 8 }
             func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
+            func u32Unsigned(_ o: Int) -> UInt32 {
+                UInt32(base[o])
+                    | (UInt32(base[o + 1]) << 8)
+                    | (UInt32(base[o + 2]) << 16)
+                    | (UInt32(base[o + 3]) << 24)
+            }
 
             guard countBytes >= 22 else { throw Malformed() }
             var end = countBytes - 22
@@ -23,13 +46,15 @@ nonisolated enum ZipArchive {
             guard end >= floor else { throw Malformed() }
 
             let count = u16(end + 10)
+            guard count <= maxEntryCount else { throw Malformed() }
             var cursor = u32(end + 16)
-            let root = destination.standardizedFileURL.path + "/"
+            let rootPath = destination.standardizedFileURL.path
+            let root = rootPath + "/"
             var total = 0
 
             enum PlannedKind {
                 case directory
-                case file(method: Int, start: Int, compressedSize: Int, size: Int)
+                case file(method: Int, start: Int, compressedSize: Int, size: Int, expectedCRC: UInt32)
             }
             struct PlannedEntry {
                 let target: URL
@@ -42,7 +67,10 @@ nonisolated enum ZipArchive {
             for _ in 0..<count {
                 guard cursor >= 0, cursor + 46 <= countBytes, u32(cursor) == 0x0201_4B50 else { throw Malformed() }
                 let versionMadeBy = u16(cursor + 4) >> 8
+                let flags = u16(cursor + 8)
+                guard (flags & 0x1) == 0 else { throw Malformed() }
                 let method = u16(cursor + 10)
+                let expectedCRC = u32Unsigned(cursor + 16)
                 let compressedSize = u32(cursor + 20)
                 let size = u32(cursor + 24)
                 let nameLength = u16(cursor + 28)
@@ -66,14 +94,15 @@ nonisolated enum ZipArchive {
                 let isDirectory = name.hasSuffix("/") || isDirectoryAttr
                 let cleanName = isDirectory && name.hasSuffix("/") ? String(name.dropLast()) : name
                 let target = destination.appending(path: cleanName).standardizedFileURL
-                guard (target.path + (isDirectory ? "/" : "")).hasPrefix(root) || target.path == destination.standardizedFileURL.path else {
-                    throw Malformed()
-                }
                 if isDirectory {
+                    guard (target.path + "/").hasPrefix(root) || target.path == rootPath else { throw Malformed() }
                     plan.append(PlannedEntry(target: target, kind: .directory))
                     continue
                 }
+                guard target.path.hasPrefix(root), target.path != rootPath else { throw Malformed() }
                 guard localOffset >= 0, localOffset + 30 <= countBytes, u32(localOffset) == 0x0403_4B50 else { throw Malformed() }
+                let localFlags = u16(localOffset + 6)
+                guard (localFlags & 0x1) == 0 else { throw Malformed() }
                 let start = localOffset + 30 + u16(localOffset + 26) + u16(localOffset + 28)
                 guard start >= 0, start + compressedSize <= countBytes else { throw Malformed() }
                 switch method {
@@ -84,7 +113,7 @@ nonisolated enum ZipArchive {
                 default:
                     throw Malformed()
                 }
-                plan.append(PlannedEntry(target: target, kind: .file(method: method, start: start, compressedSize: compressedSize, size: size)))
+                plan.append(PlannedEntry(target: target, kind: .file(method: method, start: start, compressedSize: compressedSize, size: size, expectedCRC: expectedCRC)))
             }
 
             let fm = FileManager.default
@@ -95,7 +124,7 @@ nonisolated enum ZipArchive {
                 switch entry.kind {
                 case .directory:
                     try fm.createDirectory(at: entry.target, withIntermediateDirectories: true)
-                case let .file(method, start, compressedSize, size):
+                case let .file(method, start, compressedSize, size, expectedCRC):
                     let contents: Data
                     if method == 0 {
                         contents = Data(bytes: base + start, count: compressedSize)
@@ -111,6 +140,7 @@ nonisolated enum ZipArchive {
                         guard written == size else { throw Malformed() }
                         contents = Data(output.prefix(size))
                     }
+                    guard crc32(contents) == expectedCRC else { throw Malformed() }
                     try fm.createDirectory(at: entry.target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try contents.write(to: entry.target)
                 }

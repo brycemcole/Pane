@@ -17,17 +17,31 @@ enum SafariImportExport {
         }
     }
 
+    struct ImportError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private static let maxImportBytes = 64 * 1024 * 1024
+
     static func importFile(at url: URL, into store: BrowserStore) async throws -> ImportSummary {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let ext = url.pathExtension.lowercased()
         let stagingDir = Paths.staging
+        let expectedProfileID = store.profileID
         enum ParsedItem {
             case bookmarks([(title: String, url: URL, favorite: Bool, folderName: String?)])
             case history(Data)
         }
         let parsedItems: [ParsedItem] = try await Task.detached(priority: .userInitiated) {
+            if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), fileSize > maxImportBytes {
+                throw ImportError(message: "That import file is larger than 64 MB.")
+            }
             let data = try Data(contentsOf: url)
+            guard data.count <= maxImportBytes else {
+                throw ImportError(message: "That import file is larger than 64 MB.")
+            }
             if ext == "zip" {
                 let tempDir = stagingDir.appending(path: "SafariImport-\(UUID().uuidString)", directoryHint: .isDirectory)
                 defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -37,7 +51,8 @@ enum SafariImportExport {
                 while let file = enumerator?.nextObject() as? URL {
                     let name = file.lastPathComponent.lowercased()
                     if name.hasSuffix(".html") || name.hasSuffix(".htm"),
-                       let html = try? String(contentsOf: file, encoding: .utf8) {
+                       let htmlData = try? Data(contentsOf: file),
+                       let html = String(data: htmlData, encoding: .utf8) ?? String(data: htmlData, encoding: .isoLatin1) {
                         out.append(.bookmarks(parseNetscapeBookmarks(html)))
                     } else if name.contains("history"), name.hasSuffix(".json"),
                               let jsonData = try? Data(contentsOf: file) {
@@ -50,6 +65,12 @@ enum SafariImportExport {
             }
             return []
         }.value
+
+        guard store.profileID == expectedProfileID,
+              store.profileID == ProfileStorage.activeID,
+              !store.isResettingLibrary else {
+            return ImportSummary()
+        }
 
         var summary = ImportSummary()
         for item in parsedItems {
@@ -68,7 +89,7 @@ enum SafariImportExport {
         var folderStack: [String?] = []
         var pendingFolder: String?
 
-        let tokenPattern = "(?is)<h3[^>]*>(.*?)</h3>|<a\\b[^>]*href=(?:\"([^\"]*)\"|'([^']*)')[^>]*>(.*?)</a>|<dl\\b[^>]*>|</dl>"
+        let tokenPattern = "(?is)<h3[^>]*>(.*?)</h3>|<a\\b[^>]*\\s+href\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')[^>]*>(.*?)</a>|<dl\\b[^>]*>|</dl>"
         guard let regex = try? NSRegularExpression(pattern: tokenPattern) else { return [] }
         let ns = html as NSString
         let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
@@ -115,16 +136,26 @@ enum SafariImportExport {
     private static func importSafariHistoryJSON(_ data: Data, into store: BrowserStore) -> Int {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let records = root["history"] as? [[String: Any]] else { return 0 }
-        var added = 0
-        for item in records.prefix(500).reversed() {
+        var entries: [(url: URL, title: String, date: Date)] = []
+        entries.reserveCapacity(min(records.count, 5_000))
+        for item in records.prefix(5_000) {
             guard let rawURL = item["url"] as? String,
                   let url = URL(string: rawURL),
                   ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
             let title = item["title"] as? String ?? ""
-            store.history.record(url, title: title)
-            added += 1
+            let date: Date
+            if let usec = item["time_usec"] as? Double {
+                date = Date(timeIntervalSince1970: usec / 1_000_000)
+            } else if let usecInt = item["time_usec"] as? Int64 {
+                date = Date(timeIntervalSince1970: Double(usecInt) / 1_000_000)
+            } else if let usecInt = item["time_usec"] as? Int {
+                date = Date(timeIntervalSince1970: Double(usecInt) / 1_000_000)
+            } else {
+                date = .now
+            }
+            entries.append((url: url, title: title, date: date))
         }
-        return added
+        return store.history.importEntries(entries)
     }
 
     static func exportBookmarksHTML(from bookmarks: BookmarkStore) -> URL? {
@@ -174,12 +205,9 @@ enum SafariImportExport {
         lines.append("</DL><p>")
 
         let output = Paths.staging.appending(path: "Pane Bookmarks.html")
-        do {
-            try lines.joined(separator: "\n").write(to: output, atomically: true, encoding: .utf8)
-            return output
-        } catch {
-            return nil
-        }
+        guard let data = lines.joined(separator: "\n").data(using: .utf8) else { return nil }
+        safeWrite(data, to: output)
+        return FileManager.default.fileExists(atPath: output.path) ? output : nil
     }
 }
 

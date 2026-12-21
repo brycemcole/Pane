@@ -107,6 +107,10 @@ nonisolated enum ProfilePasscode {
         }
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
+
+    static func delete(for id: UUID) {
+        SecItemDelete(query(id) as CFDictionary)
+    }
 }
 
 nonisolated struct SyncedProfile: Codable {
@@ -125,6 +129,8 @@ final class ProfileManager {
     let cloud = PaneCloudSync()
     private let registryKey = "pane.profiles"
     @ObservationIgnored private(set) var isSwitching = false
+    @ObservationIgnored private var failedAttempts: [UUID: Int] = [:]
+    @ObservationIgnored private var lockoutUntil: [UUID: Date] = [:]
 
     init() {
         let defaults = UserDefaults.standard
@@ -137,7 +143,7 @@ final class ProfileManager {
         current = selected
         defaults.set(selected.id.uuidString, forKey: "pane.activeProfile")
         locked = selected.locked
-        browser = BrowserStore()
+        browser = BrowserStore(deferActivation: selected.locked)
     }
 
     private func save() {
@@ -161,6 +167,8 @@ final class ProfileManager {
         if profile.locked {
             guard let verifier = restored.verifier else { throw CocoaError(.fileReadCorruptFile) }
             try ProfilePasscode.restoreVerifier(verifier, for: profile.id)
+        } else {
+            ProfilePasscode.delete(for: profile.id)
         }
         let wasLocked = profiles.first(where: { $0.id == profile.id })?.locked ?? false
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
@@ -175,7 +183,15 @@ final class ProfileManager {
         save()
     }
 
+    func removeCloudProfile(id: UUID) {
+        guard id != ProfileStorage.originalID, id != current.id else { return }
+        profiles.removeAll { $0.id == id }
+        ProfilePasscode.delete(for: id)
+        save()
+    }
+
     func create(name: String, passcode: String?) async -> Bool {
+        guard !isSwitching else { return false }
         guard !browser.downloads.hasOngoingWork, browser.extensions.installing.isEmpty else {
             error = "Finish or cancel downloads and extension installs before switching users."; return false
         }
@@ -192,7 +208,13 @@ final class ProfileManager {
         }
         profiles.append(profile)
         save()
-        return await select(profile, passcode: passcode)
+        let switched = await select(profile, passcode: passcode)
+        if !switched {
+            profiles.removeAll { $0.id == profile.id }
+            ProfilePasscode.delete(for: profile.id)
+            save()
+        }
+        return switched
     }
 
     @MainActor
@@ -230,13 +252,38 @@ final class ProfileManager {
         isSwitching = true
         defer { isSwitching = false }
         guard let profile = profiles.first(where: { $0.id == requested.id }) else { return false }
-        if profile.locked, !(await ProfilePasscode.verifyAsync(passcode ?? "", for: profile.id)) {
-            error = "Incorrect passcode."; return false
+        if profile.locked {
+            if let until = lockoutUntil[profile.id], until > .now {
+                let remaining = max(1, Int(ceil(until.timeIntervalSinceNow)))
+                error = "Too many attempts. Try again in \(remaining)s."
+                return false
+            }
+            if !(await ProfilePasscode.verifyAsync(passcode ?? "", for: profile.id)) {
+                let attempts = (failedAttempts[profile.id] ?? 0) + 1
+                failedAttempts[profile.id] = attempts
+                if attempts >= 5 {
+                    let delay: TimeInterval = attempts == 5 ? 30 : (attempts == 6 ? 60 : 300)
+                    lockoutUntil[profile.id] = Date.now.addingTimeInterval(delay)
+                    error = "Incorrect passcode. Try again in \(Int(delay))s."
+                } else {
+                    error = "Incorrect passcode."
+                }
+                return false
+            }
+            failedAttempts[profile.id] = nil
+            lockoutUntil[profile.id] = nil
         }
-        if profile.id == current.id { locked = false; error = nil; return true }
-        guard !browser.downloads.hasOngoingWork,
-              browser.extensions.installing.isEmpty else {
-            error = "Finish or cancel downloads and extension installs before switching users."; return false
+        if profile.id == current.id {
+            locked = false
+            browser.activateIfNeeded()
+            error = nil
+            return true
+        }
+        if !locked {
+            guard !browser.downloads.hasOngoingWork,
+                  browser.extensions.installing.isEmpty else {
+                error = "Finish or cancel downloads and extension installs before switching users."; return false
+            }
         }
         await dismissPresentedModals()
         browser.shutdownForProfileSwitch()
@@ -256,7 +303,12 @@ final class ProfileManager {
         save()
     }
 
-    func setPasscode(_ code: String) async -> Bool {
+    func setPasscode(_ code: String, currentPasscode: String? = nil) async -> Bool {
+        if current.locked {
+            guard let currentPasscode, await ProfilePasscode.verifyAsync(currentPasscode, for: current.id) else {
+                error = "Current passcode is incorrect."; return false
+            }
+        }
         guard code.count >= 6, code.allSatisfy(\.isNumber) else {
             error = "Use at least 6 digits."; return false
         }
@@ -299,6 +351,7 @@ struct ProfilesView: View {
     @Environment(ProfileManager.self) private var manager
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var currentCode = ""
     @State private var code = ""
     @State private var confirmation = ""
     @State private var selected: BrowserProfile?
@@ -326,7 +379,10 @@ struct ProfilesView: View {
                         HStack {
                             Label(profile.name, systemImage: profile.symbol)
                             Spacer()
-                            if profile.locked { Image(systemName: "lock.fill").font(.caption) }
+                            if profile.locked {
+                                Image(systemName: "lock.fill").font(.caption)
+                                    .accessibilityLabel("Locked")
+                            }
                             if profile.id == manager.current.id { Image(systemName: "checkmark") }
                         }
                     }
@@ -350,7 +406,7 @@ struct ProfilesView: View {
                     }
                 } label: { Label("Choose User Icon", systemImage: manager.current.symbol) }
                 Button(manager.current.locked ? "Change User Passcode" : "Lock This User") {
-                    settingLock = true; code = ""; confirmation = ""
+                    settingLock = true; currentCode = ""; code = ""; confirmation = ""
                 }
                 if manager.current.locked { Button("Lock Now") { manager.lock(); dismiss() } }
             } footer: {
@@ -383,7 +439,7 @@ struct ProfilesView: View {
                             Task {
                                 let ok = await manager.create(name: name, passcode: code.isEmpty ? nil : code)
                                 verifying = false
-                                if ok { creating = false }
+                                if ok { creating = false; code = ""; confirmation = "" }
                             }
                         }.disabled(verifying || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!code.isEmpty && (code.count < 6 || code != confirmation || !code.allSatisfy(\.isNumber))))
                     }
@@ -394,14 +450,15 @@ struct ProfilesView: View {
             }
             .scrollEdgeEffectStyle(.soft, for: .all)
         }
-        .alert("Unlock \(selected?.name ?? "User")", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+        .alert("Unlock \(selected?.name ?? "User")", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil; code = "" } })) {
             SecureField("Passcode", text: $code).keyboardType(.numberPad)
-            Button("Cancel", role: .cancel) { selected = nil }
+            Button("Cancel", role: .cancel) { selected = nil; code = "" }
             Button("Unlock") {
                 guard let profile = selected else { return }
                 let entered = code
                 let sameProfile = profile.id == manager.current.id
                 selected = nil
+                code = ""
                 Task {
                     if await manager.select(profile, passcode: entered), sameProfile { dismiss() }
                 }
@@ -410,23 +467,26 @@ struct ProfilesView: View {
         .sheet(isPresented: $settingLock) {
             NavigationStack {
                 Form {
+                    if manager.current.locked {
+                        SecureField("Current passcode", text: $currentCode).keyboardType(.numberPad)
+                    }
                     SecureField("New passcode", text: $code).keyboardType(.numberPad)
                     SecureField("Confirm passcode", text: $confirmation).keyboardType(.numberPad)
                     Text("Use at least 6 digits. If you forget it, this user cannot be unlocked.").font(.footnote).foregroundStyle(.secondary)
                 }
                 .navigationTitle("User Passcode")
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { settingLock = false } }
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { settingLock = false; currentCode = ""; code = ""; confirmation = "" } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Save") {
                             verifying = true
                             Task {
-                                let ok = await manager.setPasscode(code)
+                                let ok = await manager.setPasscode(code, currentPasscode: manager.current.locked ? currentCode : nil)
                                 verifying = false
-                                if ok { settingLock = false }
+                                if ok { settingLock = false; currentCode = ""; code = ""; confirmation = "" }
                             }
                         }
-                        .disabled(verifying || code.count < 6 || code != confirmation || !code.allSatisfy(\.isNumber))
+                        .disabled(verifying || (manager.current.locked && currentCode.isEmpty) || code.count < 6 || code != confirmation || !code.allSatisfy(\.isNumber))
                     }
                 }
                 .alert("Users", isPresented: errorBinding) {

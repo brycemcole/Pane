@@ -700,7 +700,9 @@ final class BrowserSettings {
         let downloadSharingOwner = UserDefaults.standard.string(forKey: PaneDefaults.Key.downloadSharingOwner)
         let netShieldCount = UserDefaults.standard.object(forKey: "netShieldCount")
         let netShieldUpdated = UserDefaults.standard.object(forKey: "netShieldUpdated")
+        let netShieldLastAttempt = UserDefaults.standard.object(forKey: "netShieldLastAttempt")
         let netShieldByProfile = UserDefaults.standard.dictionary(forKey: "pane.netShieldIdentifiersByProfile")
+        let cookieRulesByProfile = UserDefaults.standard.dictionary(forKey: "pane.3pCookiesIdentifiersByProfile")
         let chatHostID = UserDefaults.standard.string(forKey: "feeds.chatgpt.hostURN")
         let chatClientID = UserDefaults.standard.string(forKey: "feeds.chatgpt.clientID")
         if let domain { PaneDefaults.store.removePersistentDomain(forName: domain) }
@@ -710,7 +712,9 @@ final class BrowserSettings {
             if let downloadSharingOwner { UserDefaults.standard.set(downloadSharingOwner, forKey: PaneDefaults.Key.downloadSharingOwner) }
             if let netShieldCount { UserDefaults.standard.set(netShieldCount, forKey: "netShieldCount") }
             if let netShieldUpdated { UserDefaults.standard.set(netShieldUpdated, forKey: "netShieldUpdated") }
+            if let netShieldLastAttempt { UserDefaults.standard.set(netShieldLastAttempt, forKey: "netShieldLastAttempt") }
             if let netShieldByProfile { UserDefaults.standard.set(netShieldByProfile, forKey: "pane.netShieldIdentifiersByProfile") }
+            if let cookieRulesByProfile { UserDefaults.standard.set(cookieRulesByProfile, forKey: "pane.3pCookiesIdentifiersByProfile") }
             if let chatHostID { UserDefaults.standard.set(chatHostID, forKey: "feeds.chatgpt.hostURN") }
             if let chatClientID { UserDefaults.standard.set(chatClientID, forKey: "feeds.chatgpt.clientID") }
         }

@@ -4,7 +4,7 @@ import Translation
 import SwiftUI
 import WebKit
 
-enum FeedMode: String, Codable {
+nonisolated enum FeedMode: String, Codable, Sendable {
     case latest, shuffle
 }
 
@@ -70,8 +70,12 @@ enum FeedStorage {
     }
 
     static func prune(in support: URL, keeping favorites: [Bookmark]) {
-        let root = support.appending(path: "FavoriteFeeds")
         let keep = Set(favorites.filter { $0.feed != nil }.map { $0.id.uuidString })
+        prune(in: support, keepingFeedIDs: keep)
+    }
+
+    nonisolated static func prune(in support: URL, keepingFeedIDs keep: Set<String>) {
+        let root = support.appending(path: "FavoriteFeeds")
         let files = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for file in files where !keep.contains(file.lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
