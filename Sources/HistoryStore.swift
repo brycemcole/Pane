@@ -1,14 +1,14 @@
 import Foundation
 import Observation
 
-struct HistoryEntry: Codable, Identifiable, Hashable {
+nonisolated struct HistoryEntry: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var url: URL
     var title: String
     var date: Date
 }
 
-private struct HistoryData: Codable {
+private nonisolated struct HistoryData: Codable, Sendable {
     static let currentVersion = 1
     let version: Int
     let items: [HistoryEntry]
@@ -18,6 +18,7 @@ private struct HistoryData: Codable {
 final class HistoryStore {
     private(set) var entries: [HistoryEntry] = []
     @ObservationIgnored private let file = Paths.support.appending(path: "history.json")
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.bryce.pane.history", qos: .utility)
     @ObservationIgnored var isProtected: (URL) -> Bool = { _ in false }
     @ObservationIgnored var isHidden: (URL) -> Bool = { _ in false }
     @ObservationIgnored private var saveTask: Task<Void, Never>?
@@ -28,6 +29,9 @@ final class HistoryStore {
                 entries = versioned.items
             } else if let legacy = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
                 entries = legacy
+            } else if !data.isEmpty {
+                let backup = file.deletingLastPathComponent().appending(path: "history.corrupt-\(Int(Date.now.timeIntervalSince1970)).json")
+                try? FileManager.default.copyItem(at: file, to: backup)
             }
         }
     }
@@ -36,7 +40,20 @@ final class HistoryStore {
 
     func reset() {
         saveTask?.cancel()
+        saveTask = nil
         entries = []
+    }
+
+    func flush() {
+        saveTask?.cancel()
+        saveTask = nil
+        let snapshot = HistoryData(version: HistoryData.currentVersion, items: entries)
+        let target = file
+        ioQueue.sync {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                safeWrite(data, to: target)
+            }
+        }
     }
 
     func record(_ url: URL, title: String) {
@@ -51,6 +68,26 @@ final class HistoryStore {
         scheduleSave()
     }
 
+    @discardableResult
+    func importEntries(_ imported: [(url: URL, title: String, date: Date)]) -> Int {
+        var added = 0
+        var existing = Set(entries.map { "\($0.url.absoluteString)|\(Int($0.date.timeIntervalSince1970))" })
+        for item in imported {
+            guard ["http", "https"].contains(item.url.scheme?.lowercased() ?? ""),
+                  !isProtected(item.url) else { continue }
+            let key = "\(item.url.absoluteString)|\(Int(item.date.timeIntervalSince1970))"
+            guard existing.insert(key).inserted else { continue }
+            entries.append(HistoryEntry(url: item.url, title: item.title, date: item.date))
+            added += 1
+        }
+        if added > 0 {
+            entries.sort { $0.date > $1.date }
+            if entries.count > 5000 { entries.removeLast(entries.count - 5000) }
+            scheduleSave()
+        }
+        return added
+    }
+
     func updateTitle(for url: URL, title: String) {
         guard !title.isEmpty, let index = entries.prefix(5).firstIndex(where: { $0.url == url }), entries[index].title != title else { return }
         entries[index].title = title
@@ -62,9 +99,16 @@ final class HistoryStore {
         scheduleSave()
     }
 
+    func removeAll(forHost host: String) {
+        let target = Self.normalizedHost(host)
+        guard !target.isEmpty else { return }
+        entries.removeAll { Self.normalizedHost($0.url.host() ?? "") == target }
+        scheduleSave()
+    }
+
     func clear(since date: Date) {
         entries.removeAll { $0.date >= date }
-        scheduleSave()
+        flush()
     }
 
     func recent(limit: Int) -> [HistoryEntry] {
@@ -112,11 +156,17 @@ final class HistoryStore {
     }
 
     func latestVisit(forHost host: String) -> Date? {
+        let target = Self.normalizedHost(host)
+        guard !target.isEmpty else { return nil }
         for entry in entries where !isHidden(entry.url) {
-            let entryHost = (entry.url.host() ?? "").replacingOccurrences(of: "www.", with: "")
-            if entryHost == host { return entry.date }
+            if Self.normalizedHost(entry.url.host() ?? "") == target { return entry.date }
         }
         return nil
+    }
+
+    private static func normalizedHost(_ host: String) -> String {
+        let lower = host.lowercased()
+        return lower.hasPrefix("www.") ? String(lower.dropFirst(4)) : lower
     }
 
     func search(_ query: String, limit: Int) -> [HistoryEntry] {
@@ -170,8 +220,11 @@ final class HistoryStore {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
             let versioned = HistoryData(version: HistoryData.currentVersion, items: entries)
-            guard let data = try? JSONEncoder().encode(versioned) else { return }
-            safeWrite(data, to: file)
+            let target = file
+            ioQueue.async {
+                guard let data = try? JSONEncoder().encode(versioned) else { return }
+                safeWrite(data, to: target)
+            }
         }
     }
 }

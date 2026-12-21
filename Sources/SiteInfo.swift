@@ -2,13 +2,13 @@ import Foundation
 import Observation
 import SwiftUI
 
-struct SiteInfo: Codable, Sendable {
+nonisolated struct SiteInfo: Codable, Sendable {
     var description: String?
     var imageURL: URL?
     var headlines: [String] = []
     var fetched = Date.now
 
-    nonisolated init(description: String? = nil, imageURL: URL? = nil, headlines: [String] = [], fetched: Date = .now) {
+    init(description: String? = nil, imageURL: URL? = nil, headlines: [String] = [], fetched: Date = .now) {
         self.description = description
         self.imageURL = imageURL
         self.headlines = headlines
@@ -21,11 +21,16 @@ struct SiteInfo: Codable, Sendable {
 final class SiteInfoStore {
     static let shared = SiteInfoStore()
     private(set) var infos: [String: SiteInfo] = [:]
-    private(set) var images: [String: UIImage] = [:]
     @ObservationIgnored private var inflight: Set<String> = []
-    @ObservationIgnored private let dir = URL.cachesDirectory.appending(path: "SiteInfo", directoryHint: .isDirectory)
+    @ObservationIgnored private let baseDir = URL.cachesDirectory.appending(path: "SiteInfo", directoryHint: .isDirectory)
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.bryce.pane.siteInfo", qos: .utility)
 
-    private init() { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+    private init() { try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true) }
+
+    private func profileDir(for profileID: UUID?) -> URL {
+        let folder = (profileID ?? ProfileStorage.originalID).uuidString
+        return baseDir.appending(path: folder, directoryHint: .isDirectory)
+    }
 
     private func key(_ url: URL) -> String {
         let host = Self.normalizedHost(url)
@@ -36,16 +41,39 @@ final class SiteInfoStore {
         return "\(host)-\(String(h, radix: 36))"
     }
 
-    private func file(_ key: String, _ ext: String) -> URL { dir.appending(path: "\(key).\(ext)") }
+    private func file(_ key: String, profileID: UUID?) -> URL {
+        profileDir(for: profileID).appending(path: "\(key).json")
+    }
 
     func info(for url: URL) -> SiteInfo? { infos[key(url)] }
-    func image(for url: URL) -> UIImage? { images[key(url)] }
+
+    func clearMemory() {
+        infos.removeAll()
+        inflight.removeAll()
+    }
+
+    func clearAll(profileID: UUID?) {
+        infos.removeAll()
+        inflight.removeAll()
+        let dir = profileDir(for: profileID)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
 
     func refresh(_ url: URL) async {
+        guard Self.isSafePublicHTTPURL(url) else { return }
+        let profileID = ProfileStorage.activeID
         let k = key(url)
         guard !k.isEmpty, !inflight.contains(k) else { return }
-        if infos[k] == nil, let data = try? Data(contentsOf: file(k, "json")), let cached = try? JSONDecoder().decode(SiteInfo.self, from: data) {
-            infos[k] = cached
+        let cacheFile = file(k, profileID: profileID)
+        if infos[k] == nil {
+            let cached: SiteInfo? = await Task.detached(priority: .utility) {
+                guard let data = try? Data(contentsOf: cacheFile) else { return nil }
+                return try? JSONDecoder().decode(SiteInfo.self, from: data)
+            }.value
+            guard profileID == ProfileStorage.activeID else { return }
+            if let cached { infos[k] = cached }
         }
         let ttl: TimeInterval = (infos[k]?.headlines.isEmpty == false || Self.hasKnownFeed(url)) ? 900 : 6 * 3600
         if let existing = infos[k],
@@ -55,12 +83,18 @@ final class SiteInfoStore {
         defer { inflight.remove(k) }
 
         var info = await Self.loadSiteInfo(url)
+        guard profileID == ProfileStorage.activeID else { return }
         if info.headlines.isEmpty, let previous = infos[k], !previous.headlines.isEmpty {
             info.headlines = previous.headlines
             if info.description == nil { info.description = previous.description }
         }
         infos[k] = info
-        if let data = try? JSONEncoder().encode(info) { try? data.write(to: file(k, "json")) }
+        let snapshot = info
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                safeWrite(data, to: cacheFile)
+            }
+        }
     }
 
     private nonisolated static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"
@@ -71,6 +105,29 @@ final class SiteInfoStore {
             host.removeFirst(prefix.count)
         }
         return host
+    }
+
+    nonisolated static func isSafePublicHTTPURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              var host = url.host()?.lowercased(), !host.isEmpty else { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local")
+            || host == "::1" || host == "0:0:0:0:0:0:0:1"
+            || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            return false
+        }
+        let octets = host.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4 && host.allSatisfy({ $0.isNumber || $0 == "." }) {
+            let (a, b) = (octets[0], octets[1])
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (16...31).contains(b) { return false }
+            if a == 192 && b == 168 { return false }
+            if a == 100 && (64...127).contains(b) { return false }
+        }
+        return true
     }
 
     private nonisolated static func hasKnownFeed(_ url: URL) -> Bool {
@@ -92,8 +149,11 @@ final class SiteInfoStore {
         }
         if host == "reddit.com" || host == "old.reddit.com" {
             let trimmed = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let base = trimmed.isEmpty ? "https://www.reddit.com/.rss" : "https://www.reddit.com/\(trimmed)/.rss"
-            return URL(string: base)
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = "www.reddit.com"
+            components.path = trimmed.isEmpty ? "/.rss" : "/\(trimmed)/.rss"
+            return components.url
         }
         let feeds: [String: String] = [
             "bbc.com": "https://feeds.bbci.co.uk/news/rss.xml",
@@ -137,7 +197,7 @@ final class SiteInfoStore {
         if let page {
             info.description = page.description
             info.imageURL = page.image
-            if headlines.isEmpty, let discovered = page.feedURL {
+            if headlines.isEmpty, let discovered = page.feedURL, isSafePublicHTTPURL(discovered) {
                 headlines = await fetchFeedTitles(discovered)
             }
             if headlines.isEmpty {
@@ -149,13 +209,13 @@ final class SiteInfoStore {
     }
 
     private nonisolated static func hackerNewsTop() async -> [String] {
-        guard let (data, _) = try? await URLSession.shared.data(from: URL(string: "https://hacker-news.firebaseio.com/v0/topstories.json")!),
+        guard let (data, _) = try? await ProfileStorage.anonymousNetwork.data(from: URL(string: "https://hacker-news.firebaseio.com/v0/topstories.json")!),
               let ids = try? JSONDecoder().decode([Int].self, from: data) else { return [] }
         struct Item: Decodable { let title: String? }
         return await withTaskGroup(of: (Int, String?).self) { group in
             for (i, id) in ids.prefix(3).enumerated() {
                 group.addTask {
-                    guard let (d, _) = try? await URLSession.shared.data(from: URL(string: "https://hacker-news.firebaseio.com/v0/item/\(id).json")!) else { return (i, nil) }
+                    guard let (d, _) = try? await ProfileStorage.anonymousNetwork.data(from: URL(string: "https://hacker-news.firebaseio.com/v0/item/\(id).json")!) else { return (i, nil) }
                     return (i, (try? JSONDecoder().decode(Item.self, from: d))?.title)
                 }
             }
@@ -166,10 +226,11 @@ final class SiteInfoStore {
     }
 
     private nonisolated static func fetchFeedTitles(_ feedURL: URL) async -> [String] {
+        guard isSafePublicHTTPURL(feedURL) else { return [] }
         var req = URLRequest(url: feedURL, timeoutInterval: 8)
         req.setValue(mobileUA, forHTTPHeaderField: "User-Agent")
         req.setValue("application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8", forHTTPHeaderField: "Accept")
-        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return [] }
+        guard let (data, _) = try? await ProfileStorage.anonymousNetwork.data(for: req) else { return [] }
         let parser = FeedTitleParser(limit: 3)
         let xml = XMLParser(data: Data(data.prefix(250_000)))
         xml.delegate = parser
@@ -178,9 +239,10 @@ final class SiteInfoStore {
     }
 
     private nonisolated static func fetchPage(_ url: URL) async -> PageData? {
+        guard isSafePublicHTTPURL(url) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue(mobileUA, forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        guard let (data, _) = try? await ProfileStorage.anonymousNetwork.data(for: req) else { return nil }
         let html = String(decoding: data.prefix(350_000), as: UTF8.self)
         func extractQuoted(_ pattern: String, in text: String) -> String? {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
@@ -193,28 +255,23 @@ final class SiteInfoStore {
             return nil
         }
         func meta(_ names: [String]) -> String? {
+            let ns = html as NSString
+            let headRange = NSRange(location: 0, length: min(ns.length, 80_000))
             for name in names {
-                for pattern in [
-                    "<meta\\b[^>]+(?:property|name)=[\"']\(name)[\"'][^>]*>",
-                    "<meta\\b[^>]*>",
-                ] {
-                    if pattern.hasPrefix("<meta\\b[^>]+(") {
-                        if let r = html.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
-                           let val = extractQuoted("content\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", in: String(html[r])) {
-                            return val
-                        }
-                    } else if let regex = try? NSRegularExpression(pattern: "<meta\\b[^>]+(?:property|name)\\s*=\\s*(?:\"\(name)\"|'\(name)')[^>]*>", options: [.caseInsensitive]) {
-                        let ns = html as NSString
-                        if let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: min(ns.length, 80_000))),
-                           let val = extractQuoted("content\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", in: ns.substring(with: match.range)) {
-                            return val
-                        }
-                    }
+                guard let regex = try? NSRegularExpression(
+                    pattern: "<meta\\b[^>]+(?:property|name)\\s*=\\s*(?:\"\(name)\"|'\(name)')[^>]*>",
+                    options: [.caseInsensitive]
+                ) else { continue }
+                if let match = regex.firstMatch(in: html, range: headRange),
+                   let val = extractQuoted("content\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", in: ns.substring(with: match.range)) {
+                    return val
                 }
             }
             return nil
         }
-        let image = meta(["og:image", "twitter:image"]).flatMap { URL(string: $0, relativeTo: url)?.absoluteURL }
+        let image = meta(["og:image", "twitter:image"])
+            .flatMap { URL(string: $0, relativeTo: url)?.absoluteURL }
+            .flatMap { isSafePublicHTTPURL($0) ? $0 : nil }
         let description = meta(["og:description", "description", "twitter:description"])
         let feedURL = discoverFeedURL(in: html, baseURL: url)
         let fallback = feedURL == nil ? extractHTMLHeadlines(from: html) : []
@@ -236,7 +293,8 @@ final class SiteInfoStore {
             let r = hrefMatch.range(at: 1).location != NSNotFound ? hrefMatch.range(at: 1) : hrefMatch.range(at: 2)
             guard r.location != NSNotFound else { continue }
             let rawHref = decodeHTMLEntities(tagNS.substring(with: r))
-            guard let resolved = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL else { continue }
+            guard let resolved = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL,
+                  isSafePublicHTTPURL(resolved) else { continue }
             if lower.contains("comment") {
                 if candidate == nil { candidate = resolved }
                 continue
@@ -325,7 +383,7 @@ final class SiteInfoStore {
     nonisolated static func decodeHTMLEntities(_ text: String) -> String {
         var s = text
         let named: [(String, String)] = [
-            ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+            ("&lt;", "<"), ("&gt;", ">"),
             ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"),
             ("&nbsp;", " "), ("&rsquo;", "\u{2019}"), ("&lsquo;", "\u{2018}"),
             ("&ldquo;", "\u{201C}"), ("&rdquo;", "\u{201D}"),
@@ -334,19 +392,23 @@ final class SiteInfoStore {
         for (entity, replacement) in named where s.contains(entity) {
             s = s.replacingOccurrences(of: entity, with: replacement)
         }
-        guard s.contains("&#"),
-              let regex = try? NSRegularExpression(pattern: "&#(x[0-9a-fA-F]+|[0-9]+);") else { return s }
-        let ns = s as NSString
-        let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
-        for match in matches.reversed() {
-            let code = ns.substring(with: match.range(at: 1))
-            let scalarValue: UInt32? = code.hasPrefix("x") || code.hasPrefix("X")
-                ? UInt32(code.dropFirst(), radix: 16)
-                : UInt32(code)
-            if let scalarValue, let scalar = UnicodeScalar(scalarValue),
-               let swiftRange = Range(match.range, in: s) {
-                s.replaceSubrange(swiftRange, with: String(scalar))
+        if s.contains("&#"),
+           let regex = try? NSRegularExpression(pattern: "&#(x[0-9a-fA-F]+|[0-9]+);") {
+            let ns = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                let code = ns.substring(with: match.range(at: 1))
+                let scalarValue: UInt32? = code.hasPrefix("x") || code.hasPrefix("X")
+                    ? UInt32(code.dropFirst(), radix: 16)
+                    : UInt32(code)
+                if let scalarValue, let scalar = UnicodeScalar(scalarValue),
+                   let swiftRange = Range(match.range, in: s) {
+                    s.replaceSubrange(swiftRange, with: String(scalar))
+                }
             }
+        }
+        if s.contains("&amp;") {
+            s = s.replacingOccurrences(of: "&amp;", with: "&")
         }
         return s
     }

@@ -19,9 +19,11 @@ struct TabsView: View {
     @State private var showingAddUser = false
     @State private var showingPasscode = false
     @State private var userName = ""
+    @State private var currentPasscode = ""
     @State private var passcode = ""
     @State private var confirmation = ""
     @State private var confirmCloseAll = false
+    @State private var confirmCloseOthersTab: BrowserTab?
     @State private var deletingGroup: TabGroup?
     @State private var searchQuery = ""
     @State private var showingNewGroup = false
@@ -122,7 +124,7 @@ struct TabsView: View {
                                         select: { selectWithoutSlide { store.select(tab) } },
                                         unpin: { store.togglePin(tab) },
                                         duplicate: { store.duplicate(tab) },
-                                        close: { withAnimation(.spring(duration: 0.3, bounce: 0.08)) { store.close(tab) } }
+                                        close: { withAnimation(reduceMotion ? .default : .spring(duration: 0.3, bounce: 0.08)) { store.close(tab) } }
                                     )
                                     .id(tab.id)
                                 }
@@ -142,10 +144,10 @@ struct TabsView: View {
                                     trackFrames: presenting,
                                     groups: store.tabGroups,
                                     select: { selectWithoutSlide { store.select(tab) } },
-                                    close: { withAnimation(.spring(duration: 0.3, bounce: 0.08)) { store.close(tab) } },
+                                    close: { withAnimation(reduceMotion ? .default : .spring(duration: 0.3, bounce: 0.08)) { store.close(tab) } },
                                     onPin: { store.togglePin(tab) },
                                     onDuplicate: { store.duplicate(tab) },
-                                    onCloseOthers: { store.closeOtherTabs(keeping: tab) },
+                                    onCloseOthers: { confirmCloseOthersTab = tab },
                                     onMoveToGroup: { store.move(tab, toGroup: $0) },
                                     onNewGroup: {
                                         movingTabToNewGroup = tab
@@ -216,14 +218,22 @@ struct TabsView: View {
                 deletingGroup = nil
             }
         }
-        .alert("Unlock \(selectedUser?.name ?? "User")", isPresented: Binding(get: { selectedUser != nil }, set: { if !$0 { selectedUser = nil } })) {
+        .confirmationDialog("Close all other unpinned tabs?", isPresented: Binding(get: { confirmCloseOthersTab != nil }, set: { if !$0 { confirmCloseOthersTab = nil } }), titleVisibility: .visible) {
+            Button("Close Other Tabs", role: .destructive) {
+                if let tab = confirmCloseOthersTab { store.closeOtherTabs(keeping: tab) }
+                confirmCloseOthersTab = nil
+            }
+        }
+        .alert("Unlock \(selectedUser?.name ?? "User")", isPresented: Binding(get: { selectedUser != nil }, set: { if !$0 { selectedUser = nil; passcode = "" } })) {
             SecureField("Passcode", text: $passcode).keyboardType(.numberPad)
-            Button("Cancel", role: .cancel) { selectedUser = nil }
+            Button("Cancel", role: .cancel) { selectedUser = nil; passcode = "" }
             Button("Unlock") {
+                let entered = passcode
+                passcode = ""
                 if let selectedUser {
-                    Task { @MainActor [passcode] in
+                    Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(80))
-                        _ = await profiles.select(selectedUser, passcode: passcode)
+                        _ = await profiles.select(selectedUser, passcode: entered)
                     }
                 }
                 selectedUser = nil
@@ -231,21 +241,37 @@ struct TabsView: View {
         }
         .alert("Add User", isPresented: $showingAddUser) {
             TextField("Name", text: $userName)
-            Button("Cancel", role: .cancel) { }
+            Button("Cancel", role: .cancel) { userName = "" }
             Button("Add") {
-                Task { @MainActor [userName] in
+                let entered = userName
+                userName = ""
+                Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(80))
-                    _ = await profiles.create(name: userName, passcode: nil)
+                    _ = await profiles.create(name: entered, passcode: nil)
                 }
             }
                 .disabled(userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: { Text("Set a passcode from the user menu after creating the user.") }
         .alert("User Passcode", isPresented: $showingPasscode) {
+            if profiles.current.locked {
+                SecureField("Current passcode", text: $currentPasscode).keyboardType(.numberPad)
+            }
             SecureField("New passcode", text: $passcode).keyboardType(.numberPad)
             SecureField("Confirm passcode", text: $confirmation).keyboardType(.numberPad)
-            Button("Cancel", role: .cancel) { }
-            Button("Save") { Task { [passcode] in _ = await profiles.setPasscode(passcode) } }
-                .disabled(passcode.count < 6 || passcode != confirmation || !passcode.allSatisfy(\.isNumber))
+            Button("Cancel", role: .cancel) {
+                currentPasscode = ""
+                passcode = ""
+                confirmation = ""
+            }
+            Button("Save") {
+                let enteredCurrent = currentPasscode
+                let enteredNew = passcode
+                currentPasscode = ""
+                passcode = ""
+                confirmation = ""
+                Task { _ = await profiles.setPasscode(enteredNew, currentPasscode: profiles.current.locked ? enteredCurrent : nil) }
+            }
+                .disabled((profiles.current.locked && currentPasscode.isEmpty) || passcode.count < 6 || passcode != confirmation || !passcode.allSatisfy(\.isNumber))
         } message: { Text("Use at least 6 digits. If you forget it, this user cannot be unlocked.") }
         .alert("Users", isPresented: Binding(get: { presenting && profiles.error != nil }, set: { if !$0 { profiles.error = nil } })) {
             Button("OK", role: .cancel) { profiles.error = nil }
@@ -365,6 +391,7 @@ struct TabsView: View {
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .circle)
                 .disabled(store.recentlyClosed.isEmpty)
+                .opacity(store.recentlyClosed.isEmpty ? 0.4 : 1)
                 .accessibilityLabel("Recently Closed Tabs")
 
                 Spacer(minLength: 0)
@@ -493,7 +520,7 @@ struct TabsView: View {
                 }
             } label: { Label("Choose User Icon", systemImage: "face.smiling") }
             Button {
-                passcode = ""; confirmation = ""; showingPasscode = true
+                currentPasscode = ""; passcode = ""; confirmation = ""; showingPasscode = true
             } label: {
                 Label(profiles.current.locked ? "Change Passcode" : "Set Passcode", systemImage: "lock")
             }
@@ -613,6 +640,8 @@ private struct PinnedTabChip: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tab.isMuted ? "\(tab.displayTitle), Pinned, Muted" : "\(tab.displayTitle), Pinned")
+        .accessibilityValue(active ? "Current Tab" : "")
+        .accessibilityAddTraits(active ? .isSelected : [])
         .contextMenu {
             Button(action: unpin) { Label("Unpin Tab", systemImage: "pin.slash") }
             Button(action: duplicate) { Label("Duplicate Tab", systemImage: "plus.square.on.square") }
@@ -629,6 +658,7 @@ struct TabCard: View {
     static let previewAspect: CGFloat = 0.64
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let tab: BrowserTab
     let active: Bool
     var canPin = true
@@ -656,7 +686,7 @@ struct TabCard: View {
             let dismissX = max(480, (pan.view?.window?.bounds.width ?? 480) + 120)
             if abs(projected) > 200 || abs(x) > 130 {
                 closing = true
-                withAnimation(.smooth(duration: 0.2)) {
+                withAnimation(reduceMotion ? .default : .smooth(duration: 0.2)) {
                     dragX = (x == 0 ? projected : x) < 0 ? -dismissX : dismissX
                 } completion: {
                     close()
@@ -672,7 +702,7 @@ struct TabCard: View {
     }
 
     private func resetSwipe() {
-        withAnimation(.spring(duration: 0.32, bounce: 0.14)) { dragX = 0 }
+        withAnimation(reduceMotion ? .default : .spring(duration: 0.32, bounce: 0.14)) { dragX = 0 }
     }
 
     var body: some View {

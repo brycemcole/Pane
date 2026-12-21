@@ -44,6 +44,7 @@ final class DownloadItem: Identifiable {
     @ObservationIgnored var exportPending = false
     @ObservationIgnored var isStream = false
     @ObservationIgnored var streamTask: Task<Void, Never>?
+    @ObservationIgnored var isPrivate = false
 
     init(id: UUID = UUID(), filename: String, directory: URL) {
         self.id = id
@@ -136,7 +137,7 @@ nonisolated struct DownloadScan: Sendable {
     let folderFiles: [URL: [URL]]
     let unlocked: Set<String>
 
-    static func make(pending: Set<URL>, unlocked requested: Set<String>) -> DownloadScan {
+    static func make(pending: Set<URL>, unlocked requested: Set<String>, profileID: UUID?) -> DownloadScan {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.creationDateKey, .isDirectoryKey]
         func list(_ dir: URL) -> [(url: URL, isDirectory: Bool, created: Date)] {
@@ -149,15 +150,19 @@ nonisolated struct DownloadScan: Sendable {
         func newestFirst(_ entries: [(url: URL, isDirectory: Bool, created: Date)]) -> [URL] {
             entries.sorted { $0.created > $1.created }.map(\.url)
         }
-        let root = list(Paths.downloads)
+        let supportDir = Paths.support(for: profileID)
+        let downloadsDir = Paths.downloads(for: profileID)
+        let lockedDir = supportDir.appending(path: "LockedDownloads", directoryHint: .isDirectory)
+        let privateDir = supportDir.appending(path: "PrivateDownloads", directoryHint: .isDirectory)
+        let root = list(downloadsDir)
         let rootFiles = newestFirst(root.filter { !$0.isDirectory && !pending.contains($0.url) })
-        let privateFiles: [URL] = if let privateDir = Paths.existingEphemeralPrivateDownloads {
+        let privateFiles: [URL] = if fm.fileExists(atPath: privateDir.path) {
             newestFirst(list(privateDir).filter { !$0.isDirectory && !pending.contains($0.url) })
         } else {
             []
         }
         let folders = (root.filter(\.isDirectory).map { DownloadFolder(url: $0.url, isLocked: false) }
-            + list(Paths.lockedDownloads).filter(\.isDirectory).map { DownloadFolder(url: $0.url, isLocked: true) })
+            + list(lockedDir).filter(\.isDirectory).map { DownloadFolder(url: $0.url, isLocked: true) })
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let unlocked = requested.filter { name in folders.contains { $0.isLocked && $0.name == name } }
         var folderFiles: [URL: [URL]] = [:]
@@ -190,6 +195,7 @@ final class DownloadManager: NSObject {
     private(set) var duplicatePrompts: [DuplicatePrompt] = []
     @ObservationIgnored private var compressionTasks: [URL: Task<URL, Error>] = [:]
     @ObservationIgnored private var compressionQueue: [DownloadItem] = []
+    @ObservationIgnored private var pendingHiddenCompressions: [DownloadItem] = []
     @ObservationIgnored private var activeCompressionItem: DownloadItem?
     @ObservationIgnored private var batchTask: Task<BatchSummary, Never>?
     @ObservationIgnored private let recordsURL = Paths.support.appending(path: "downloads.json")
@@ -251,19 +257,21 @@ final class DownloadManager: NSObject {
         let supportRoot = Paths.support(for: profileID)
         Task.detached(priority: .utility) {
             let fm = FileManager.default
-            let cutoff = Date.now.addingTimeInterval(-3600)
+            let stagingCutoff = Date.now.addingTimeInterval(-3600)
+            let partsCutoff = Date.now.addingTimeInterval(-86_400)
             for dirName in ["Streams", "Staging"] {
                 let dir = supportRoot.appending(path: dirName, directoryHint: .isDirectory)
                 for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
                     let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    if dirName == "Streams" || modified < cutoff { try? fm.removeItem(at: url) }
+                    if modified < stagingCutoff { try? fm.removeItem(at: url) }
                 }
             }
             for dirName in ["Parts", "IncomingDownloads"] {
                 let dir = supportRoot.appending(path: dirName, directoryHint: .isDirectory)
-                for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+                for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
                     if let uuid = UUID(uuidString: url.lastPathComponent), activeIDs.contains(uuid) { continue }
-                    try? fm.removeItem(at: url)
+                    let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    if modified < partsCutoff { try? fm.removeItem(at: url) }
                 }
             }
         }
@@ -281,8 +289,9 @@ final class DownloadManager: NSObject {
 
     private func recordKey(for url: URL) -> String {
         let target = url.standardizedFileURL.path
+        let lockedRoot = Paths.support(for: profileID).appending(path: "LockedDownloads", directoryHint: .isDirectory)
         for (prefixName, base) in [("Downloads", Paths.downloads(for: profileID).standardizedFileURL.path),
-                                   ("LockedDownloads", Paths.lockedDownloads.standardizedFileURL.path)] {
+                                   ("LockedDownloads", lockedRoot.standardizedFileURL.path)] {
             let prefix = base.hasSuffix("/") ? base : base + "/"
             if target.hasPrefix(prefix) {
                 return "\(prefixName)/\(target.dropFirst(prefix.count))"
@@ -356,6 +365,7 @@ final class DownloadManager: NSObject {
         }
         let rawName = url.lastPathComponent
         let item = DownloadItem(filename: (rawName.isEmpty || rawName == "/") ? "Download" : rawName, directory: directory)
+        item.isPrivate = !webView.configuration.websiteDataStore.isPersistent || directory.lastPathComponent == "PrivateDownloads"
         item.sourceURL = url
         item.sourcePage = webView.backForwardList.currentItem?.url ?? webView.url
         item.webView = webView
@@ -368,8 +378,8 @@ final class DownloadManager: NSObject {
     }
 
     private func fulfillFromCache(_ item: DownloadItem, url: URL) -> Bool {
-        guard item.directory.lastPathComponent != "PrivateDownloads" else { return false }
-        if let cached = MediaDiskCache.cachedFile(for: url) {
+        guard !item.isPrivate, item.directory.lastPathComponent != "PrivateDownloads" else { return false }
+        if let cached = MediaDiskCache.cachedFile(for: url, profileID: profileID) {
             item.filename = cached.filename
             let targetDir = item.directory
             let itemID = item.id
@@ -522,7 +532,7 @@ final class DownloadManager: NSObject {
                 let request: URLRequest
                 if let webView = item.webView { request = await Self.request(for: url, from: webView) } else { request = URLRequest(url: url) }
                 let directory = try Paths.transferDirectory(item.directory, id: item.id, profileID: profileID)
-                let file = try await StreamDownloader.download(url, request: request, into: directory, name: name) { fraction in
+                let file = try await StreamDownloader.download(url, request: request, into: directory, name: name, profileID: profileID) { fraction in
                     if item.state == .running { item.progress = fraction }
                 }
                 guard !Task.isCancelled else {
@@ -551,6 +561,8 @@ final class DownloadManager: NSObject {
         let request: URLRequest
         if let webView = item.webView {
             request = await Self.request(for: url, from: webView, referer: item.sourcePage)
+        } else if item.isPrivate {
+            request = Self.anonymousRequest(for: url, referer: item.sourcePage)
         } else {
             request = await Self.request(for: url, referer: item.sourcePage)
         }
@@ -559,7 +571,7 @@ final class DownloadManager: NSObject {
         item.partWritten = [:]
         item.partResume = [:]
         item.partRequests = [:]
-        if !item.forceSingle, !Self.isThrottled(url.host()), let plan = await Self.probe(request), plan.total >= Self.segmentThreshold {
+        if !item.forceSingle, !Self.isThrottled(url.host(), profileID: profileID), let plan = await Self.probe(request), plan.total >= Self.segmentThreshold {
             guard item.state == .running, item.attemptID == attempt else { return }
             item.totalBytes = plan.total
             if let name = plan.filename { item.filename = name }
@@ -585,14 +597,16 @@ final class DownloadManager: NSObject {
         }
     }
 
-    static func markThrottled(_ host: String) {
-        var hosts = PaneDefaults.store.dictionary(forKey: PaneDefaults.Key.throttledHosts) as? [String: Date] ?? [:]
+    static func markThrottled(_ host: String, profileID: UUID? = ProfileStorage.activeID) {
+        let store = PaneDefaults.store(for: profileID)
+        var hosts = store.dictionary(forKey: PaneDefaults.Key.throttledHosts) as? [String: Date] ?? [:]
         hosts[host.lowercased()] = .now
-        PaneDefaults.store.set(hosts, forKey: PaneDefaults.Key.throttledHosts)
+        store.set(hosts, forKey: PaneDefaults.Key.throttledHosts)
     }
 
-    static func isThrottled(_ host: String?) -> Bool {
-        guard let host, let date = (PaneDefaults.store.dictionary(forKey: PaneDefaults.Key.throttledHosts) as? [String: Date])?[host.lowercased()] else { return false }
+    static func isThrottled(_ host: String?, profileID: UUID? = ProfileStorage.activeID) -> Bool {
+        let store = PaneDefaults.store(for: profileID)
+        guard let host, let date = (store.dictionary(forKey: PaneDefaults.Key.throttledHosts) as? [String: Date])?[host.lowercased()] else { return false }
         return Date.now.timeIntervalSince(date) < 86_400
     }
 
@@ -618,6 +632,7 @@ final class DownloadManager: NSObject {
 
     func track(_ download: WKDownload, into directory: URL = Paths.downloads, visible: Bool = true, onFinish: ((URL) -> Void)? = nil, item existing: DownloadItem? = nil, export: VideoExport) {
         let item = existing ?? DownloadItem(filename: download.originalRequest?.url?.lastPathComponent ?? "Download", directory: directory)
+        item.isPrivate = item.isPrivate || (download.webView.map { !$0.configuration.websiteDataStore.isPersistent } ?? false) || directory.lastPathComponent == "PrivateDownloads"
         item.onFinish = onFinish ?? item.onFinish
         item.download = download
         item.webView = download.webView
@@ -625,11 +640,11 @@ final class DownloadManager: NSObject {
         item.sourcePage = item.sourcePage ?? download.webView?.url
         if existing == nil { item.export = export }
         item.state = .running
-        webKitItems[ObjectIdentifier(download)] = item
+        let wasTracked = webKitItems.updateValue(item, forKey: ObjectIdentifier(download)) != nil
         if visible, !items.contains(where: { $0 === item }) { items.insert(item, at: 0) }
         download.delegate = self
         startTimer()
-        holdBackgroundTime()
+        if !wasTracked { holdBackgroundTime() }
     }
 
     func pause(_ item: DownloadItem) {
@@ -667,7 +682,9 @@ final class DownloadManager: NSObject {
                 }
             }
         } else if let download = item.download {
-            webKitItems[ObjectIdentifier(download)] = nil
+            if webKitItems.removeValue(forKey: ObjectIdentifier(download)) != nil {
+                releaseBackgroundTime()
+            }
             item.download = nil
             download.cancel { data in
                 Task { @MainActor in
@@ -767,7 +784,9 @@ final class DownloadManager: NSObject {
             item.task = nil
         }
         if let download = item.download {
-            webKitItems[ObjectIdentifier(download)] = nil
+            if webKitItems.removeValue(forKey: ObjectIdentifier(download)) != nil {
+                releaseBackgroundTime()
+            }
             item.download = nil
             download.cancel { _ in }
         }
@@ -826,11 +845,14 @@ final class DownloadManager: NSObject {
         }
         item.streamTask?.cancel()
         if let download = item.download {
-            webKitItems[ObjectIdentifier(download)] = nil
+            if webKitItems.removeValue(forKey: ObjectIdentifier(download)) != nil {
+                releaseBackgroundTime()
+            }
             item.download = nil
             download.cancel { _ in }
         }
         items.removeAll { $0 === item }
+        pendingHiddenCompressions.removeAll { $0 === item }
         releaseDownloadSlot(for: item.id)
     }
 
@@ -838,9 +860,16 @@ final class DownloadManager: NSObject {
         items.removeAll { $0.state == .finished }
     }
 
+    private func drainDuplicatePrompts() {
+        let pending = duplicatePrompts
+        duplicatePrompts.removeAll()
+        for prompt in pending { prompt.cancel() }
+    }
+
     func shutdownForProfileSwitch() {
         timer?.invalidate()
         timer = nil
+        drainDuplicatePrompts()
         suspendCompressions()
         cancelBatch()
         refreshGeneration += 1
@@ -851,7 +880,10 @@ final class DownloadManager: NSObject {
     }
 
     func reset() {
+        timer?.invalidate()
+        timer = nil
         refreshGeneration += 1
+        drainDuplicatePrompts()
         cancelBatch()
         downloadQueue.removeAll()
         activeDownloadIDs.removeAll()
@@ -859,7 +891,9 @@ final class DownloadManager: NSObject {
         inFlightBeginIDs.removeAll()
         mergingIDs.removeAll()
         retryingSlots.removeAll()
+        cancelledIDs.removeAll()
         compressionQueue.removeAll()
+        pendingHiddenCompressions.removeAll()
         activeCompressionItem = nil
         for task in compressionTasks.values { task.cancel() }
         for item in items {
@@ -875,6 +909,7 @@ final class DownloadManager: NSObject {
         privateFiles = []
         folderFiles = [:]
         unlocked = []
+        releaseBackgroundTime(force: true)
     }
 
     func delete(_ url: URL) {
@@ -896,9 +931,10 @@ final class DownloadManager: NSObject {
         let generation = refreshGeneration
         let pending = Set(items.filter(\.isActive).compactMap(\.fileURL))
         let unlockedNames = unlocked
+        let currentProfileID = profileID
         return Task {
             let scan = await Task.detached(priority: .userInitiated) {
-                DownloadScan.make(pending: pending, unlocked: unlockedNames)
+                DownloadScan.make(pending: pending, unlocked: unlockedNames, profileID: currentProfileID)
             }.value
             guard generation == self.refreshGeneration else { return }
             self.files = scan.files
@@ -939,11 +975,26 @@ final class DownloadManager: NSObject {
         return DownloadFolder(url: target, isLocked: locked)
     }
 
+    private func migrateRecordPrefix(from oldFolder: URL, to newFolder: URL) {
+        let oldPrefix = recordKey(for: oldFolder) + "/"
+        let newPrefix = recordKey(for: newFolder) + "/"
+        guard oldPrefix != newPrefix else { return }
+        var updated = false
+        for (key, value) in Array(records) where key.hasPrefix(oldPrefix) {
+            let suffix = key.dropFirst(oldPrefix.count)
+            records[key] = nil
+            records[newPrefix + suffix] = value
+            updated = true
+        }
+        if updated { saveRecords() }
+    }
+
     func rename(_ folder: DownloadFolder, to name: String) async {
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned != folder.name, await unlock(folder) else { return }
         let target = Paths.unique(in: folder.url.deletingLastPathComponent(), name: cleaned, avoiding: [Paths.downloads, Paths.lockedDownloads])
-        try? FileManager.default.moveItem(at: folder.url, to: target)
+        guard (try? FileManager.default.moveItem(at: folder.url, to: target)) != nil else { return }
+        migrateRecordPrefix(from: folder.url, to: target)
         if folder.isLocked { unlocked.remove(folder.name); unlocked.insert(target.lastPathComponent) }
         refresh()
     }
@@ -952,7 +1003,8 @@ final class DownloadManager: NSObject {
         guard folder.isLocked != locked else { return }
         if !locked, !(await unlock(folder)) { return }
         let target = Paths.unique(in: locked ? Paths.lockedDownloads : Paths.downloads, name: folder.name, avoiding: [Paths.downloads, Paths.lockedDownloads])
-        try? FileManager.default.moveItem(at: folder.url, to: target)
+        guard (try? FileManager.default.moveItem(at: folder.url, to: target)) != nil else { return }
+        migrateRecordPrefix(from: folder.url, to: target)
         unlocked.remove(folder.name)
         refresh()
     }
@@ -964,7 +1016,10 @@ final class DownloadManager: NSObject {
             records[file.lastPathComponent] = nil
         }
         saveRecords()
-        try? FileManager.default.removeItem(at: folder.url)
+        let folderURL = folder.url
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: folderURL)
+        }.value
         unlocked.remove(folder.name)
         refresh()
     }
@@ -974,7 +1029,11 @@ final class DownloadManager: NSObject {
             throw CocoaError(.fileReadNoPermission)
         }
         let directory = folder?.url ?? Paths.downloads
-        defer { refresh() }
+        var recordsChanged = false
+        defer {
+            if recordsChanged { saveRecords() }
+            refresh()
+        }
         for url in urls where url.deletingLastPathComponent() != directory {
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             let oldKey = recordKey(for: url)
@@ -988,7 +1047,7 @@ final class DownloadManager: NSObject {
                     if records[url.lastPathComponent] != nil, oldKey != url.lastPathComponent { records[url.lastPathComponent] = nil }
                 }
                 records[newKey] = legacyRecord
-                saveRecords()
+                recordsChanged = true
             }
             for item in items where item.fileURL == url && item.state == .finished {
                 item.directory = directory
@@ -1217,28 +1276,27 @@ final class DownloadManager: NSObject {
         }
     }
 
-    private func pendingItem(_ id: UUID) -> DownloadItem? {
-        sessionItems.values.first { $0.id == id }
-    }
-
     nonisolated private static func merge(id: UUID, profileID: UUID?, parts: Int, into directory: URL, name: String) -> URL? {
         let folder = PartFiles.directory(id, profileID: profileID)
         let destination = Paths.unique(in: directory, name: name)
         guard FileManager.default.createFile(atPath: destination.path, contents: nil),
               let output = try? FileHandle(forWritingTo: destination) else { return nil }
-        defer { try? output.close() }
-        for index in 0..<parts {
-            guard let input = try? FileHandle(forReadingFrom: folder.appending(path: "\(index)")) else {
-                try? FileManager.default.removeItem(at: destination)
-                return nil
+        do {
+            for index in 0..<parts {
+                let input = try FileHandle(forReadingFrom: folder.appending(path: "\(index)"))
+                defer { try? input.close() }
+                while let chunk = try input.read(upToCount: 8 << 20), !chunk.isEmpty {
+                    try output.write(contentsOf: chunk)
+                }
             }
-            while let chunk = try? input.read(upToCount: 8 << 20), !chunk.isEmpty {
-                try? output.write(contentsOf: chunk)
-            }
-            try? input.close()
+            try output.close()
+            try? FileManager.default.removeItem(at: folder)
+            return destination
+        } catch {
+            try? output.close()
+            try? FileManager.default.removeItem(at: destination)
+            return nil
         }
-        try? FileManager.default.removeItem(at: folder)
-        return destination
     }
 
     private func finish(_ item: DownloadItem, file: URL) {
@@ -1257,6 +1315,9 @@ final class DownloadManager: NSObject {
                     item.state = .running
                     item.exportFile = finished
                     item.exportPending = true
+                    if !items.contains(where: { $0 === item }), !pendingHiddenCompressions.contains(where: { $0 === item }) {
+                        pendingHiddenCompressions.append(item)
+                    }
                     return
                 }
                 startCompression(item, file: finished, mode: mode)
@@ -1276,6 +1337,7 @@ final class DownloadManager: NSObject {
         item.exportFile = file
         item.export = mode
         item.exportPending = false
+        pendingHiddenCompressions.removeAll { $0 === item }
         if activeCompressionItem !== item, !compressionQueue.contains(where: { $0 === item }) {
             compressionQueue.append(item)
         }
@@ -1308,8 +1370,18 @@ final class DownloadManager: NSObject {
                 } else {
                     compressed = try? await ImageCompressor.compress(file)
                 }
+                guard item.exportToken == token else {
+                    // If compression finished right as suspendCompressions() ran, complete with the compressed file
+                    // instead of letting resumeCompressions() re-encode an already-compressed output.
+                    if let compressed, item.exportPending {
+                        item.exportPending = false
+                        item.exportFile = compressed
+                        self.pendingHiddenCompressions.removeAll { $0 === item }
+                        self.complete(item, file: compressed)
+                    }
+                    return
+                }
                 if let compressed { item.exportFile = compressed }
-                guard item.exportToken == token else { return }
                 item.exportToken = nil
                 item.compressing = false
                 item.compressionQueued = false
@@ -1323,20 +1395,33 @@ final class DownloadManager: NSObject {
     }
 
     func suspendCompressions() {
+        var targets: [DownloadItem] = items.filter(\.compressing)
+        for item in compressionQueue where !targets.contains(where: { $0 === item }) {
+            targets.append(item)
+        }
+        if let active = activeCompressionItem, !targets.contains(where: { $0 === active }) {
+            targets.append(active)
+        }
         compressionQueue.removeAll()
         activeCompressionItem = nil
-        for item in items where item.compressing {
+        for item in targets {
             item.exportToken = nil
             item.exportPending = true
             item.compressing = false
             item.compressionQueued = false
             item.compressionTask?.cancel()
             item.compressionTask = nil
+            if !items.contains(where: { $0 === item }), !pendingHiddenCompressions.contains(where: { $0 === item }) {
+                pendingHiddenCompressions.append(item)
+            }
         }
     }
 
     func resumeCompressions() {
-        for item in items where item.exportPending && item.compressionTask == nil {
+        let candidates = items + pendingHiddenCompressions
+        pendingHiddenCompressions.removeAll()
+        var seen: Set<ObjectIdentifier> = []
+        for item in candidates where seen.insert(ObjectIdentifier(item)).inserted && item.exportPending && item.compressionTask == nil {
             guard let file = item.exportFile, FileManager.default.fileExists(atPath: file.path) else {
                 item.exportPending = false
                 item.state = .failed("Downloaded file is missing")
@@ -1552,7 +1637,6 @@ final class DownloadManager: NSObject {
         if webKitItems.isEmpty {
             timer?.invalidate()
             timer = nil
-            releaseBackgroundTime()
         }
     }
 
@@ -1616,7 +1700,7 @@ final class DownloadManager: NSObject {
         return request
     }
 
-    static func request(for url: URL, referer: URL?) async -> URLRequest {
+    static func anonymousRequest(for url: URL, referer: URL?) -> URLRequest {
         var request = URLRequest(url: url)
         if let referer, referer != url {
             request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
@@ -1624,6 +1708,11 @@ final class DownloadManager: NSObject {
         if let cached = cachedUserAgent {
             request.setValue(cached, forHTTPHeaderField: "User-Agent")
         }
+        return request
+    }
+
+    static func request(for url: URL, referer: URL?) async -> URLRequest {
+        var request = anonymousRequest(for: url, referer: referer)
         let cookies = matchingCookies(await ProfileStorage.websiteDataStore.httpCookieStore.allCookies(), for: url)
         for (field, value) in HTTPCookie.requestHeaderFields(with: cookies) {
             request.setValue(value, forHTTPHeaderField: field)
@@ -1654,9 +1743,15 @@ extension DownloadManager: WKDownloadDelegate {
             return completionHandler(existing)
         }
         if item.resumeData == nil, Paths.isLibraryDownload(item.directory), confirmDuplicate(url: download.originalRequest?.url ?? item.sourceURL, filename: suggestedFilename, proceed: { [weak self] in
-            self?.chooseDestination(for: item, response: response, suggestedFilename: suggestedFilename, completionHandler: completionHandler)
+            guard let self else {
+                completionHandler(nil)
+                return
+            }
+            self.chooseDestination(for: item, response: response, suggestedFilename: suggestedFilename, completionHandler: completionHandler)
         }, cancel: { [weak self] in
-            self?.webKitItems[ObjectIdentifier(download)] = nil
+            if self?.webKitItems.removeValue(forKey: ObjectIdentifier(download)) != nil {
+                self?.releaseBackgroundTime()
+            }
             self?.items.removeAll { $0 === item }
             completionHandler(nil)
         }) { return }
@@ -1678,11 +1773,13 @@ extension DownloadManager: WKDownloadDelegate {
 
     func downloadDidFinish(_ download: WKDownload) {
         guard let item = webKitItems.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        releaseBackgroundTime()
         if let url = item.fileURL { finish(item, file: url) } else { item.state = .finished }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         guard let item = webKitItems.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        releaseBackgroundTime()
         item.resumeData = resumeData ?? item.resumeData
         if item.state == .running, !item.userPaused {
             item.state = .failed(resumeData != nil ? "Interrupted" : error.localizedDescription)
@@ -1702,6 +1799,17 @@ nonisolated final class BackgroundDownloader: NSObject, URLSessionDownloadDelega
 
     private final class SessionDelegateProxy: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         weak var owner: BackgroundDownloader?
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            var next = request
+            if let fromHost = task.originalRequest?.url?.host()?.lowercased(),
+               let toHost = request.url?.host()?.lowercased(),
+               fromHost != toHost {
+                next.setValue(nil, forHTTPHeaderField: "Cookie")
+                next.setValue(nil, forHTTPHeaderField: "Referer")
+            }
+            completionHandler(next)
+        }
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
             owner?.urlSession(session, downloadTask: downloadTask, didWriteData: bytesWritten, totalBytesWritten: totalBytesWritten, totalBytesExpectedToWrite: totalBytesExpectedToWrite)
@@ -1761,7 +1869,7 @@ nonisolated final class BackgroundDownloader: NSObject, URLSessionDownloadDelega
     }
 
     static func filename(suggested: String?, response: URLResponse?) -> String {
-        var name = suggested?.isEmpty == false ? suggested! : (response?.url?.lastPathComponent ?? "download")
+        var name = suggested.flatMap { $0.isEmpty ? nil : $0 } ?? (response?.url?.lastPathComponent ?? "download")
         if name == "Unknown" || name.isEmpty { name = response?.url?.lastPathComponent ?? "download" }
         if (name as NSString).pathExtension.isEmpty, let mime = response?.mimeType, let ext = UTType(mimeType: mime)?.preferredFilenameExtension {
             name += ".\(ext)"
@@ -1777,8 +1885,10 @@ nonisolated final class BackgroundDownloader: NSObject, URLSessionDownloadDelega
         lock.unlock()
         guard due else { return }
         let meta = cachedMeta(of: downloadTask)
-        Task { @MainActor in
-            BackgroundDownloader.shared.manager?.sessionProgress(task: id, meta: meta, written: totalBytesWritten, expected: totalBytesExpectedToWrite)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                BackgroundDownloader.shared.manager?.sessionProgress(task: id, meta: meta, written: totalBytesWritten, expected: totalBytesExpectedToWrite)
+            }
         }
     }
 
@@ -1793,7 +1903,7 @@ nonisolated final class BackgroundDownloader: NSObject, URLSessionDownloadDelega
                 let throttled = [429, 503].contains(http?.statusCode ?? 0)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        if throttled, let host = downloadTask.originalRequest?.url?.host() { DownloadManager.markThrottled(host) }
+                        if throttled, let host = downloadTask.originalRequest?.url?.host() { DownloadManager.markThrottled(host, profileID: meta.profileID) }
                         BackgroundDownloader.shared.manager?.sessionFailed(task: id, meta: meta, message: BackgroundDownloader.rangeUnsupported, resumeData: nil, cancelled: false)
                     }
                 }
@@ -1809,9 +1919,12 @@ nonisolated final class BackgroundDownloader: NSObject, URLSessionDownloadDelega
                     guard parts.count == 2, let lo = Int64(parts[0]), let hi = Int64(parts[1]) else { return nil }
                     return lo...hi
                 }
-                let expectedLower = sentBounds?.lowerBound ?? meta.rangeLower ?? lower
-                let expectedUpper = sentBounds?.upperBound ?? meta.rangeUpper ?? upper
-                if size != upper - lower + 1 || lower != expectedLower || upper != expectedUpper {
+                // For resumed parts, URLSession requests bytes=<resumedOffset>-<upper> and stitches
+                // prior + new bytes into `location`, so `lower >= expectedLower` and `size` equals the full part length.
+                let expectedLower = meta.rangeLower ?? sentBounds?.lowerBound ?? lower
+                let expectedUpper = meta.rangeUpper ?? sentBounds?.upperBound ?? upper
+                let expectedSize = expectedUpper - expectedLower + 1
+                if size != expectedSize || lower < expectedLower || lower > expectedUpper || upper != expectedUpper {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             BackgroundDownloader.shared.manager?.sessionFailed(task: id, meta: meta, message: BackgroundDownloader.rangeUnsupported, resumeData: nil, cancelled: false)

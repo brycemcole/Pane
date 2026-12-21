@@ -4,7 +4,7 @@ import Translation
 import SwiftUI
 import WebKit
 
-enum FeedMode: String, Codable {
+nonisolated enum FeedMode: String, Codable, Sendable {
     case latest, shuffle
 }
 
@@ -70,8 +70,12 @@ enum FeedStorage {
     }
 
     static func prune(in support: URL, keeping favorites: [Bookmark]) {
-        let root = support.appending(path: "FavoriteFeeds")
         let keep = Set(favorites.filter { $0.feed != nil }.map { $0.id.uuidString })
+        prune(in: support, keepingFeedIDs: keep)
+    }
+
+    nonisolated static func prune(in support: URL, keepingFeedIDs keep: Set<String>) {
+        let root = support.appending(path: "FavoriteFeeds")
         let files = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for file in files where !keep.contains(file.lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
@@ -100,19 +104,38 @@ private struct FeedThumbnail: View {
         .accessibilityHidden(true)
         .task(id: url) {
             let file = folder.appending(path: Self.filename(url))
-            image = UIImage(contentsOfFile: file.path)
+            let targetFolder = folder
+            let targetURL = url
             failed = false
-            guard image == nil else { return }
+            image = nil
+            let cached: UIImage? = await Task.detached(priority: .utility) {
+                UIImage(contentsOfFile: file.path)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let cached {
+                image = cached
+                return
+            }
             do {
-                let (data, _) = try await FeedReader.session.data(from: url)
+                let (data, response) = try await FeedReader.session.data(from: targetURL)
                 try Task.checkCancellation()
-                guard let photo = UIImage(data: data),
-                      let small = await photo.byPreparingThumbnail(ofSize: CGSize(width: 480, height: 480)) else {
-                    throw URLError(.cannotDecodeContentData)
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode),
+                      data.count <= 8_000_000 else {
+                    throw URLError(.badServerResponse)
                 }
+                let decoded: UIImage? = await Task.detached(priority: .utility) {
+                    guard let photo = UIImage(data: data),
+                          let small = photo.preparingThumbnail(of: CGSize(width: 480, height: 480)) else {
+                        return nil
+                    }
+                    try? FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+                    try? small.jpegData(compressionQuality: 0.86)?.write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
+                    return small
+                }.value
                 try Task.checkCancellation()
-                image = small
-                try? small.jpegData(compressionQuality: 0.86)?.write(to: file, options: [.atomic, .completeFileProtection])
+                guard let decoded else { throw URLError(.cannotDecodeContentData) }
+                image = decoded
             } catch {
                 if !Task.isCancelled { failed = true }
             }
@@ -472,15 +495,31 @@ private enum FeedReader {
         return feed.url
     }
 
+    private final class NavigationErrorWatcher: NSObject, WKNavigationDelegate {
+        var error: Error?
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            self.error = error
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            self.error = error
+        }
+    }
+
     private static func renderedItems(_ url: URL, script: String, hosts: [String]) async throws -> [FeedItem] {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         let browser = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 1000), configuration: configuration)
-        defer { browser.stopLoading() }
+        let watcher = NavigationErrorWatcher()
+        browser.navigationDelegate = watcher
+        defer {
+            browser.navigationDelegate = nil
+            browser.stopLoading()
+        }
         browser.load(URLRequest(url: url, timeoutInterval: 20))
         for _ in 0..<24 {
             try await Task.sleep(for: .seconds(1))
+            if let error = watcher.error { throw error }
             guard browser.url?.scheme == "https", let host = browser.url?.host(), hosts.contains(host),
                   let result = try? await browser.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .defaultClient),
                   let json = result as? String else { continue }

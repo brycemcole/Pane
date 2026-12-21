@@ -1,9 +1,11 @@
 import Foundation
 
 nonisolated enum PaneDefaults {
-    static var store: UserDefaults {
-        guard let id = ProfileStorage.activeID else { return .standard }
-        return UserDefaults(suiteName: "com.bryce.pane.profile.\(id.uuidString)")!
+    static var store: UserDefaults { store(for: ProfileStorage.activeID) }
+
+    static func store(for id: UUID?) -> UserDefaults {
+        guard let id else { return .standard }
+        return UserDefaults(suiteName: "com.bryce.pane.profile.\(id.uuidString)") ?? .standard
     }
 
     enum Key {

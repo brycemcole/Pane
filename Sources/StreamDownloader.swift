@@ -44,6 +44,7 @@ nonisolated struct HLSPlaylist: Equatable {
     let kind: Kind
     var mapKey: Key? = nil
     var mapByteRange: ClosedRange<Int64>? = nil
+    var mediaSequence: Int = 0
 
     static func parse(_ text: String, base: URL) throws -> HLSPlaylist {
         let cleaned = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
@@ -134,7 +135,7 @@ nonisolated struct HLSPlaylist: Equatable {
             }
         }
         guard !segments.isEmpty else { throw StreamError.noSegments }
-        return HLSPlaylist(kind: .media(segments: segments, map: map), mapKey: mapKey, mapByteRange: mapByteRange)
+        return HLSPlaylist(kind: .media(segments: segments, map: map), mapKey: mapKey, mapByteRange: mapByteRange, mediaSequence: sequence)
     }
 
     static func attributes(in line: String) -> [String: String] {
@@ -183,20 +184,22 @@ nonisolated struct HLSPlaylist: Equatable {
 nonisolated enum StreamDownloader {
     private static let fragmentedExtensions: Set<String> = ["m4s", "mp4", "m4a", "m4v", "cmfv", "cmfa"]
     private static let concurrency = 4
+    private static let retryableHTTPStatuses: Set<Int> = [429, 502, 503, 504]
 
     static func isPlaylist(_ url: URL) -> Bool {
         ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.path().lowercased().hasSuffix(".m3u8")
     }
 
-    static func download(_ url: URL, request template: URLRequest, into directory: URL, name: String, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
-        let work = Paths.support.appending(path: "Streams/\(UUID().uuidString)", directoryHint: .isDirectory)
+    static func download(_ url: URL, request template: URLRequest, into directory: URL, name: String, profileID: UUID? = ProfileStorage.activeID, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+        let work = Paths.support(for: profileID).appending(path: "Streams/\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
 
-        var playlist = try HLSPlaylist.parse(String(decoding: try await fetchData(template, url), as: UTF8.self), base: url)
+        let originHost = template.url?.host()?.lowercased() ?? url.host()?.lowercased()
+        var playlist = try HLSPlaylist.parse(String(decoding: try await fetchData(template, url, originHost: originHost), as: UTF8.self), base: url)
         if case .master(let variants) = playlist.kind {
             guard let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) else { throw StreamError.noSegments }
-            playlist = try HLSPlaylist.parse(String(decoding: try await fetchData(template, best.url), as: UTF8.self), base: best.url)
+            playlist = try HLSPlaylist.parse(String(decoding: try await fetchData(template, best.url, originHost: originHost), as: UTF8.self), base: best.url)
         }
         guard case .media(let segments, let map) = playlist.kind else { throw StreamError.noSegments }
 
@@ -205,14 +208,14 @@ nonisolated enum StreamDownloader {
         if let mk = playlist.mapKey { keyURLs.append(mk.url) }
         keyURLs += segments.compactMap { $0.key?.url }
         for keyURL in keyURLs where keys[keyURL] == nil {
-            let data = try await fetchData(template, keyURL)
+            let data = try await fetchData(template, keyURL, originHost: originHost)
             guard data.count == kCCKeySizeAES128 else { throw StreamError.badKey }
             keys[keyURL] = data
         }
 
         let fragmented = map != nil || fragmentedExtensions.contains(segments[0].url.pathExtension.lowercased())
         var jobs: [(url: URL, key: HLSPlaylist.Key?, sequence: Int, byteRange: ClosedRange<Int64>?)] = []
-        if let map { jobs.append((map, playlist.mapKey, 0, playlist.mapByteRange)) }
+        if let map { jobs.append((map, playlist.mapKey, playlist.mediaSequence, playlist.mapByteRange)) }
         jobs += segments.map { (url: $0.url, key: $0.key, sequence: $0.sequence, byteRange: $0.byteRange) }
         let total = jobs.count
         let fetchJobs = jobs
@@ -224,7 +227,7 @@ nonisolated enum StreamDownloader {
             if let range = job.byteRange {
                 req.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
             }
-            var data = try await fetchData(req, job.url)
+            var data = try await fetchData(req, job.url, originHost: originHost, expectedByteRange: job.byteRange)
             if let key = job.key, let secret = keyData[key.url] {
                 data = try decrypt(data, key: secret, iv: iv(for: key, sequence: job.sequence))
             }
@@ -270,7 +273,7 @@ nonisolated enum StreamDownloader {
         return output
     }
 
-    static func fetchData(_ template: URLRequest, _ url: URL) async throws -> Data {
+    static func fetchData(_ template: URLRequest, _ url: URL, originHost: String? = nil, expectedByteRange: ClosedRange<Int64>? = nil) async throws -> Data {
         var attempt = 0
         while true {
             try Task.checkCancellation()
@@ -278,13 +281,32 @@ nonisolated enum StreamDownloader {
                 var request = template
                 request.url = url
                 request.timeoutInterval = 30
+                // Never forward the playlist origin's Cookie or Referer headers to a different host.
+                if let originHost, let targetHost = url.host()?.lowercased(), targetHost != originHost {
+                    request.setValue(nil, forHTTPHeaderField: "Cookie")
+                    request.setValue(nil, forHTTPHeaderField: "Referer")
+                }
                 let (data, response) = try await ProfileStorage.anonymousNetwork.data(for: request)
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    throw StreamError.badResponse(http.statusCode)
+                if let http = response as? HTTPURLResponse {
+                    guard (200..<300).contains(http.statusCode) else {
+                        throw StreamError.badResponse(http.statusCode)
+                    }
+                    if let range = expectedByteRange, http.statusCode == 200 {
+                        let lo = Int(range.lowerBound)
+                        let hi = Int(range.upperBound) + 1
+                        guard lo >= 0, hi <= data.count, lo < hi else {
+                            throw StreamError.badResponse(http.statusCode)
+                        }
+                        return Data(data[(data.startIndex + lo)..<(data.startIndex + hi)])
+                    }
                 }
                 return data
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let StreamError.badResponse(code) where retryableHTTPStatuses.contains(code) {
+                attempt += 1
+                if attempt >= 3 { throw StreamError.badResponse(code) }
+                try await Task.sleep(for: .seconds(Double(attempt)))
             } catch let error as StreamError {
                 throw error
             } catch {

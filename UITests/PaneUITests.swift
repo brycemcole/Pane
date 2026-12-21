@@ -51,6 +51,7 @@ final class PaneUITests: XCTestCase {
     }
 
     func testScrollingOverVideoDoesNotOpenMenu() throws {
+        try XCTSkipIf(testPage.isEmpty, "Set PANE_TEST_PAGE to run local media UI tests.")
         let app = launch(open: testPage)
         waitForTestPage(app)
         let onVideo = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
@@ -68,19 +69,17 @@ final class PaneUITests: XCTestCase {
     }
 
     func testTraceAndDownloadFromLinkedThumbnail() throws {
+        try XCTSkipIf(testPage.isEmpty, "Set PANE_TEST_PAGE to run local media UI tests.")
         let app = launch(open: testPage)
         waitForTestPage(app)
-        let shot = XCUIScreen.main.screenshot()
-        try? shot.pngRepresentation.write(to: URL(fileURLWithPath: "/tmp/pane-trace-before.png"))
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.52)).press(forDuration: 1.2)
         sleep(1)
-        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "/tmp/pane-trace-after.png"))
-        let trace = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Trace & Download'")).firstMatch
-        if !trace.waitForExistence(timeout: 5) {
+        let downloadFullSize = app.buttons["Download Full-Size Image"]
+        if !downloadFullSize.waitForExistence(timeout: 5) {
             XCTFail("menu: " + app.buttons.allElementsBoundByIndex.prefix(20).map(\.label).joined(separator: " | "))
             return
         }
-        trace.tap()
+        downloadFullSize.tap()
         sleep(25)
         XCTAssertEqual(app.state, .runningForeground)
     }

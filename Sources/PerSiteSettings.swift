@@ -4,6 +4,7 @@ import WebKit
 struct PerSiteSettingsView: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let tab: BrowserTab
     let host: String
 
@@ -11,6 +12,7 @@ struct PerSiteSettingsView: View {
 
     private var normalizedHost: String { host.lowercased() }
     private var zoomLevel: CGFloat { store.pageZoom(for: tab.url) }
+    private var globalNetShieldEnabled: Bool { store.settings.blockTrackers || store.settings.blockThirdPartyCookies }
 
     var body: some View {
         NavigationStack {
@@ -46,11 +48,12 @@ struct PerSiteSettingsView: View {
                     }
                 }
 
-                Section("Privacy & Content") {
+                Section {
                     Toggle("Net Shield Protection", isOn: Binding(
-                        get: { !store.isNetShieldDisabled(for: normalizedHost) },
+                        get: { globalNetShieldEnabled && !store.isNetShieldDisabled(for: normalizedHost) },
                         set: { store.setNetShieldDisabled(!$0, forHost: normalizedHost, reload: tab) }
                     ))
+                    .disabled(!globalNetShieldEnabled)
 
                     Toggle("Allow Pop-ups", isOn: Binding(
                         get: { !store.settings.blockPopups || store.popupsAllowedHosts.contains(normalizedHost) },
@@ -63,6 +66,12 @@ struct PerSiteSettingsView: View {
                         set: { store.setJavaScriptDisabled(!$0, forHost: normalizedHost, reload: tab) }
                     ))
                     .disabled(!store.settings.javaScriptEnabled)
+                } header: {
+                    Text("Privacy & Content")
+                } footer: {
+                    if !globalNetShieldEnabled {
+                        Text("Net Shield is off globally. Turn on Block Trackers or Block Third-Party Cookies in Settings to enable it per site.")
+                    }
                 }
 
                 Section("Website Data") {
@@ -94,10 +103,13 @@ struct PerSiteSettingsView: View {
                         .glassEffect(.regular, in: .capsule)
                         .padding(.top, 8)
                         .allowsHitTesting(false)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.spring(duration: 0.28, bounce: 0.05), value: store.toast)
+            .animation(reduceMotion ? .default : .spring(duration: 0.28, bounce: 0.05), value: store.toast)
+            .onChange(of: store.toast) { _, newValue in
+                if let newValue { UIAccessibility.post(notification: .announcement, argument: newValue) }
+            }
             .confirmationDialog("Clear cookies and data for \(host)?", isPresented: $confirmClearData, titleVisibility: .visible) {
                 Button("Clear Cookies & Data", role: .destructive) {
                     let dataStore = tab.isPrivate ? tab.webView.configuration.websiteDataStore : ProfileStorage.websiteDataStore
@@ -117,7 +129,7 @@ struct PerSiteSettingsView: View {
                 store.stepZoom(for: tab, direction: -1)
             } label: {
                 Image(systemName: "minus")
-                    .frame(width: 28, height: 26)
+                    .frame(minWidth: 36, minHeight: 32)
             }
             .accessibilityLabel("Zoom Out")
             .disabled(zoomLevel <= 0.51)
@@ -127,7 +139,7 @@ struct PerSiteSettingsView: View {
             } label: {
                 Text("\(Int((zoomLevel * 100).rounded()))%")
                     .font(.subheadline.monospacedDigit().weight(.medium))
-                    .frame(minWidth: 46)
+                    .frame(minWidth: 46, minHeight: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Reset Page Zoom")
@@ -137,7 +149,7 @@ struct PerSiteSettingsView: View {
                 store.stepZoom(for: tab, direction: 1)
             } label: {
                 Image(systemName: "plus")
-                    .frame(width: 28, height: 26)
+                    .frame(minWidth: 36, minHeight: 32)
             }
             .accessibilityLabel("Zoom In")
             .disabled(zoomLevel >= 2.99)

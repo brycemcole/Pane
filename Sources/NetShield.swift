@@ -12,6 +12,7 @@ nonisolated enum NetShield {
     private static let lastUpdatedKey = "netShieldUpdated"
     private static let countKey = "netShieldCount"
     private static let identifiersByProfileKey = "pane.netShieldIdentifiersByProfile"
+    private static let identifiersLock = NSLock()
 
     static let bundled = [
         "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com", "googletagmanager.com",
@@ -137,16 +138,20 @@ nonisolated enum NetShield {
             else { continue }
             result.append(compiled)
         }
+        identifiersLock.lock()
         var activeMap = UserDefaults.standard.dictionary(forKey: identifiersByProfileKey) as? [String: [String]] ?? [:]
         activeMap[profileKey] = identifiers
         UserDefaults.standard.set(activeMap, forKey: identifiersByProfileKey)
+        identifiersLock.unlock()
         return result
     }
 
     static func pruneStale() async {
         let maybeStore = await MainActor.run { WKContentRuleListStore.default() }
         guard let store = maybeStore else { return }
+        identifiersLock.lock()
         let activeMap = UserDefaults.standard.dictionary(forKey: identifiersByProfileKey) as? [String: [String]] ?? [:]
+        identifiersLock.unlock()
         let keep = Set(activeMap.values.flatMap { $0 })
         let previous = await storedIdentifiers(in: store)
         for identifier in previous where !keep.contains(identifier) {
@@ -164,6 +169,18 @@ nonisolated enum NetShield {
         return all.filter { $0.hasPrefix(prefix) }
     }
 
+    private static func sampleDomains(_ parsed: [String], limit: Int) -> [String] {
+        guard parsed.count > limit, limit > 0 else { return parsed }
+        var sampled: [String] = []
+        sampled.reserveCapacity(limit)
+        let total = parsed.count
+        for i in 0..<limit {
+            let index = (i * total) / limit
+            sampled.append(parsed[index])
+        }
+        return sampled
+    }
+
     @concurrent static func download() async -> Bool {
         UserDefaults.standard.set(Date(), forKey: lastAttemptKey)
         var request = URLRequest(url: remoteURL)
@@ -173,11 +190,12 @@ nonisolated enum NetShield {
               data.count < 25_000_000,
               let text = String(data: data, encoding: .utf8)
         else { return false }
-        let remote = Array(parse(text).prefix(maxRemoteDomains))
+        let parsed = parse(text)
+        let remote = sampleDomains(parsed, limit: maxRemoteDomains)
         guard remote.count > 1_000 else { return false }
         do {
             try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(remote.joined(separator: "\n").utf8).write(to: cacheURL, options: .atomic)
+            try Data(remote.joined(separator: "\n").utf8).write(to: cacheURL, options: [.atomic, .completeFileProtectionUnlessOpen])
         } catch {
             return false
         }

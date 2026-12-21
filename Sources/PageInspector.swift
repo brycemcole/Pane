@@ -94,7 +94,7 @@ private final class ElementInspectorRelay: NSObject, WKScriptMessageHandler {
 extension BrowserTab {
     var inspectionHost: String? {
         guard let url = webView.url, url.scheme == "http" || url.scheme == "https" else { return nil }
-        return url.host(percentEncoded: false)?.lowercased()
+        return url.host(percentEncoded: false)?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
     }
 
     func startInspecting() {

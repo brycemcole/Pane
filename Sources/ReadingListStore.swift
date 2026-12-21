@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-struct ReadingListItem: Codable, Identifiable, Hashable {
+nonisolated struct ReadingListItem: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var url: URL
     var title: String
@@ -10,7 +10,7 @@ struct ReadingListItem: Codable, Identifiable, Hashable {
     var isRead: Bool = false
 }
 
-private struct ReadingListData: Codable {
+private nonisolated struct ReadingListData: Codable, Sendable {
     static let currentVersion = 1
     let version: Int
     let items: [ReadingListItem]
@@ -18,8 +18,10 @@ private struct ReadingListData: Codable {
 
 @Observable
 final class ReadingListStore {
+    private static let maxItems = 1000
     private(set) var items: [ReadingListItem] = []
     @ObservationIgnored private let file = Paths.support.appending(path: "reading-list.json")
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.bryce.pane.readingList", qos: .utility)
 
     init() {
         reload()
@@ -36,6 +38,12 @@ final class ReadingListStore {
             items = versioned.items
         } else if let legacy = try? JSONDecoder().decode([ReadingListItem].self, from: data) {
             items = legacy
+        } else {
+            if !data.isEmpty {
+                let backup = file.deletingLastPathComponent().appending(path: "reading-list.corrupt-\(Int(Date.now.timeIntervalSince1970)).json")
+                try? FileManager.default.copyItem(at: file, to: backup)
+            }
+            items = []
         }
     }
 
@@ -57,6 +65,9 @@ final class ReadingListStore {
             items.insert(existing, at: 0)
         } else {
             items.insert(ReadingListItem(url: url, title: resolvedTitle, excerpt: cleanExcerpt), at: 0)
+            if items.count > Self.maxItems {
+                items.removeLast(items.count - Self.maxItems)
+            }
         }
         save()
     }
@@ -94,8 +105,11 @@ final class ReadingListStore {
 
     private func save() {
         let versioned = ReadingListData(version: ReadingListData.currentVersion, items: items)
-        if let data = try? JSONEncoder().encode(versioned) {
-            safeWrite(data, to: file)
+        let target = file
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(versioned) {
+                safeWrite(data, to: target)
+            }
         }
     }
 }

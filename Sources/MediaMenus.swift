@@ -4,7 +4,7 @@ import WebKit
 extension BrowserStore {
     private static let pageSchemes: Set<String> = ["http", "https"]
     private static let mediaSchemes: Set<String> = ["http", "https", "data"]
-    private static let blockedLinkSchemes: Set<String> = ["javascript", "about", "data", "blob", "vbscript"]
+    private static let blockedLinkSchemes: Set<String> = ["javascript", "about", "data", "blob", "vbscript", "file"]
 
     private static func linkEntry(_ raw: String?) -> (url: URL, raw: String)? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
@@ -42,8 +42,13 @@ extension BrowserStore {
         if let url = direct {
             items.append(downloadAction(for: url, in: tab))
             items.append(contentsOf: [
-                UIAction(title: "Share Video", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in self?.shareMedia(url, from: tab) },
-                UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { [weak self] _ in self?.newTab(url: url, opener: tab) },
+                UIAction(title: "Share Video", image: UIImage(systemName: "square.and.arrow.up")) { [weak self, weak tab] _ in
+                    guard let self, let tab else { return }
+                    self.shareMedia(url, from: tab)
+                },
+                UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { [weak self, weak tab] _ in
+                    self?.newTab(url: url, opener: tab)
+                },
             ])
         }
         for url in streams.prefix(2) {
@@ -61,70 +66,92 @@ extension BrowserStore {
     }
 
     func targetMenu(image: URL?, link: URL?, linkRaw: String? = nil, in tab: BrowserTab) -> UIMenu {
-        let store = self
         var sections: [UIMenuElement] = []
         let isWebLink = link.map { Self.pageSchemes.contains($0.scheme?.lowercased() ?? "") } ?? false
         if let link, !isWebLink {
             let rawText = linkRaw ?? link.absoluteString
             sections.append(UIMenu(options: .displayInline, children: [
-                UIAction(title: "Copy Link", image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIAction(title: "Copy Link", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
                     UIPasteboard.general.string = rawText
-                    store.showToast("Copied Link")
+                    self?.showToast("Copied Link")
                 },
                 UIAction(title: "Share Link", image: UIImage(systemName: "square.and.arrow.up")) { _ in Share.present([link]) },
-                UIAction(title: "Open Link", image: UIImage(systemName: "arrow.up.forward.app")) { _ in
+                UIAction(title: "Open Link", subtitle: String(rawText.prefix(80)), image: UIImage(systemName: "arrow.up.forward.app")) { [weak self] _ in
                     UIApplication.shared.open(link) { ok in
-                        if !ok { store.showToast("Couldn’t open link") }
+                        if !ok {
+                            Task { @MainActor in self?.showToast("Couldn’t open link") }
+                        }
                     }
                 },
             ]))
         }
         if let image {
             sections.append(UIMenu(options: .displayInline, children: [
-                UIAction(title: "Download Image", image: UIImage(systemName: "arrow.down.to.line")) { _ in store.saveMedia(image, to: .downloads, from: tab) },
-                UIAction(title: "Share Image", image: UIImage(systemName: "square.and.arrow.up")) { _ in store.shareMedia(image, from: tab) },
+                UIAction(title: "Download Image", image: UIImage(systemName: "arrow.down.to.line")) { [weak self, weak tab] _ in
+                    guard let self, let tab else { return }
+                    self.saveMedia(image, to: .downloads, from: tab)
+                },
+                UIAction(title: "Share Image", image: UIImage(systemName: "square.and.arrow.up")) { [weak self, weak tab] _ in
+                    guard let self, let tab else { return }
+                    self.shareMedia(image, from: tab)
+                },
             ]))
         }
         if let link, isWebLink {
-            let bookmarked = store.bookmarks.isBookmarked(link)
+            let bookmarked = bookmarks.isBookmarked(link)
             let quick = UIMenu(options: .displayInline, preferredElementSize: .medium, children: [
                 UIAction(title: "Share", image: UIImage(systemName: "square.and.arrow.up")) { _ in Share.present([link]) },
-                UIAction(title: "Copy Link", image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIAction(title: "Copy Link", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
                     UIPasteboard.general.url = link
-                    store.showToast("Copied Link")
+                    self?.showToast("Copied Link")
                 },
-                UIAction(title: bookmarked ? "Bookmarked" : "Bookmark", image: UIImage(systemName: bookmarked ? "bookmark.fill" : "bookmark")) { _ in
-                    store.bookmarks.toggleBookmark(title: "", url: link)
-                    store.showToast(bookmarked ? "Removed Bookmark" : "Bookmarked")
+                UIAction(title: bookmarked ? "Bookmarked" : "Bookmark", image: UIImage(systemName: bookmarked ? "bookmark.fill" : "bookmark")) { [weak self] _ in
+                    self?.bookmarks.toggleBookmark(title: "", url: link)
+                    self?.showToast(bookmarked ? "Removed Bookmark" : "Bookmarked")
                 },
             ])
             sections.append(quick)
             sections.append(UIMenu(options: .displayInline, children: [
-                UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { _ in store.newTab(url: link, opener: tab) },
-                UIAction(title: "Open in Background", image: UIImage(systemName: "square.on.square.dashed")) { _ in store.newTab(url: link, activate: false, opener: tab); store.showToast("Opened in background") },
-                UIAction(title: "Open in Private Tab", image: UIImage(systemName: "hand.raised")) { _ in store.openInPrivateTab(link) },
-            ]))
-            let favorite = store.bookmarks.isFavorite(link)
-            sections.append(UIMenu(options: .displayInline, children: [
-                UIAction(title: "Add to Reading List", image: UIImage(systemName: "eyeglasses")) { _ in
-                    store.readingList.add(url: link, title: link.host() ?? link.absoluteString)
-                    store.showToast("Added to Reading List")
+                UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { [weak self, weak tab] _ in
+                    self?.newTab(url: link, opener: tab)
                 },
-                UIAction(title: favorite ? "Remove from Favorites" : "Add to Favorites", image: UIImage(systemName: favorite ? "star.slash" : "star")) { _ in
-                    store.bookmarks.toggleFavorite(title: "", url: link)
-                    store.showToast(favorite ? "Removed from Favorites" : "Added to Favorites")
+                UIAction(title: "Open in Background", image: UIImage(systemName: "square.on.square.dashed")) { [weak self, weak tab] _ in
+                    self?.newTab(url: link, activate: false, opener: tab)
+                    self?.showToast("Opened in background")
+                },
+                UIAction(title: "Open in Private Tab", image: UIImage(systemName: "hand.raised")) { [weak self] _ in
+                    self?.openInPrivateTab(link)
+                },
+            ]))
+            let favorite = bookmarks.isFavorite(link)
+            sections.append(UIMenu(options: .displayInline, children: [
+                UIAction(title: "Add to Reading List", image: UIImage(systemName: "eyeglasses")) { [weak self] _ in
+                    self?.readingList.add(url: link, title: link.host() ?? link.absoluteString)
+                    self?.showToast("Added to Reading List")
+                },
+                UIAction(title: favorite ? "Remove from Favorites" : "Add to Favorites", image: UIImage(systemName: favorite ? "star.slash" : "star")) { [weak self] _ in
+                    self?.bookmarks.toggleFavorite(title: "", url: link)
+                    self?.showToast(favorite ? "Removed from Favorites" : "Added to Favorites")
                 },
             ]))
             var more: [UIMenuElement] = [
-                UIAction(title: "Copy Clean Link", image: UIImage(systemName: "link")) { _ in
+                UIAction(title: "Copy Clean Link", image: UIImage(systemName: "link")) { [weak self] _ in
                     UIPasteboard.general.url = link.strippedOfTrackingParameters
-                    store.showToast("Copied Clean Link")
+                    self?.showToast("Copied Clean Link")
                 },
-                UIAction(title: "Download Linked File", image: UIImage(systemName: "arrow.down.circle")) { _ in store.saveMedia(link, to: .downloads, from: tab) },
+                UIAction(title: "Download Linked File", image: UIImage(systemName: "arrow.down.circle")) { [weak self, weak tab] _ in
+                    guard let self, let tab else { return }
+                    self.saveMedia(link, to: .downloads, from: tab)
+                },
             ]
             if let image {
-                more.append(UIAction(title: "Open Image in New Tab", image: UIImage(systemName: "photo.on.rectangle")) { _ in store.newTab(url: image, opener: tab) })
-                more.append(UIAction(title: "Trace Image", image: UIImage(systemName: "scope")) { _ in store.traceAndSave(link, to: .downloads, from: tab) })
+                more.append(UIAction(title: "Open Image in New Tab", image: UIImage(systemName: "photo.on.rectangle")) { [weak self, weak tab] _ in
+                    self?.newTab(url: image, opener: tab)
+                })
+                more.append(UIAction(title: "Download Full-Size Image", image: UIImage(systemName: "photo.badge.arrow.down")) { [weak self, weak tab] _ in
+                    guard let self, let tab else { return }
+                    self.traceAndSave(link, to: .downloads, from: tab)
+                })
             }
             sections.append(UIMenu(title: "More", image: UIImage(systemName: "ellipsis"), children: more))
         }
@@ -132,8 +159,9 @@ extension BrowserStore {
     }
 
     func downloadAction(for url: URL, in tab: BrowserTab, title: String = "Download") -> UIAction {
-        UIAction(title: title, image: UIImage(systemName: "arrow.down.to.line")) { [weak self] _ in
-            self?.saveMedia(url, to: .downloads, from: tab)
+        UIAction(title: title, image: UIImage(systemName: "arrow.down.to.line")) { [weak self, weak tab] _ in
+            guard let self, let tab else { return }
+            self.saveMedia(url, to: .downloads, from: tab)
         }
     }
 
@@ -153,12 +181,20 @@ extension BrowserStore {
         tab.webView.addSubview(anchor)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         anchor.performPrimaryAction()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak anchor] in anchor?.removeFromSuperview() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak anchor] in
+            if let anchor, !anchor.menuDidDisplay { anchor.removeFromSuperview() }
+        }
     }
 }
 
 private final class MenuAnchorButton: UIButton {
     var onEnd: (() -> Void)?
+    private(set) var menuDidDisplay = false
+
+    override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
+        menuDidDisplay = true
+        super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+    }
 
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
         super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)

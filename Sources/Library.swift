@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum LibraryRoute: Hashable {
-    case favorites, bookmarks, readingList, history, downloads
+    case favorites, bookmarks, readingList, history, downloads, downloadFile(URL)
 }
 
 extension EnvironmentValues {
@@ -11,6 +11,7 @@ extension EnvironmentValues {
 struct LibraryView: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var path = NavigationPath()
 
     init(initial: LibraryRoute? = nil) {
@@ -57,10 +58,13 @@ struct LibraryView: View {
                     .glassEffect(.regular, in: .capsule)
                     .padding(.top, 8)
                     .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .animation(reduceMotion ? .default : .spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .onChange(of: store.toast) { _, newValue in
+            if let newValue { UIAccessibility.post(notification: .announcement, argument: newValue) }
+        }
         .onDisappear {
             store.downloads.lockAll()
             store.bookmarks.lockAll()
@@ -84,6 +88,8 @@ struct LibraryView: View {
                 .navigationBarTitleDisplayMode(.inline)
         case .downloads:
             DownloadsContent(folder: nil, openFolder: { path.append($0) })
+        case .downloadFile(let file):
+            DownloadsContent(folder: nil, openFolder: { path.append($0) }, initialFile: file)
         }
     }
 
@@ -132,7 +138,7 @@ struct LibraryView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(recentFiles, id: \.self) { file in
-                                Button { path.append(LibraryRoute.downloads) } label: {
+                                Button { path.append(LibraryRoute.downloadFile(file)) } label: {
                                     Color.clear
                                         .frame(width: 76, height: 76)
                                         .overlay { LocalThumb(url: file, size: 160) }
@@ -167,7 +173,8 @@ struct LibraryView: View {
                                 Favicon(url: entry.url, size: 30, cachedOnly: store.privateMode)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.title.isEmpty ? (entry.url.host() ?? entry.url.absoluteString) : entry.title).lineLimit(1)
-                                    Text(entry.url.host()?.replacingOccurrences(of: "www.", with: "") ?? entry.url.absoluteString)
+                                    let hostLabel = entry.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? entry.url.absoluteString
+                                    Text(hostLabel)
                                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer(minLength: 8)

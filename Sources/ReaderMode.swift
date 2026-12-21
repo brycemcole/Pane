@@ -107,8 +107,7 @@ final class ReaderPreferences {
 enum ReaderScripts {
     static let enter = #"""
     (function(opts) {
-      const existing = document.getElementById('__pane_reader_overlay');
-      if (existing) {
+      if (window.__paneReaderOverlay && window.__paneReaderOverlay.isConnected) {
         if (window.__paneUpdateReaderStyle) window.__paneUpdateReaderStyle(opts);
         return true;
       }
@@ -153,7 +152,8 @@ enum ReaderScripts {
 
       const clone = root.cloneNode(true);
       const dropSelectors = [
-        'script', 'style', 'noscript', 'iframe', 'nav', 'aside', 'footer',
+        'script', 'style', 'noscript', 'iframe', 'frame', 'frameset', 'object', 'embed',
+        'svg', 'math', 'base', 'link', 'meta', 'template', 'nav', 'aside', 'footer',
         'header[role="banner"]', 'form', 'button', 'input', 'select', 'textarea',
         '[role="navigation"]', '[role="banner"]', '[role="complementary"]',
         '[aria-hidden="true"]', '[hidden]', '.share', '.social', '.related', '.newsletter',
@@ -171,38 +171,56 @@ enum ReaderScripts {
             cloned.remove();
             continue;
           }
-          if (orig instanceof SVGElement) {
-            const rect = orig.getBoundingClientRect();
-            if (rect.width > 0 && rect.width <= 48 && rect.height > 0 && rect.height <= 48) {
-              cloned.setAttribute('width', String(Math.round(rect.width)));
-              cloned.setAttribute('height', String(Math.round(rect.height)));
-            }
-          }
         }
       }
       dropSelectors.forEach(sel => {
         try { clone.querySelectorAll(sel).forEach(el => el.remove()); } catch {}
       });
 
+      const safeURL = (raw, allowDataImage) => {
+        if (!raw) return null;
+        try {
+          const parsed = new URL(raw, location.href);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+          if (allowDataImage && parsed.protocol === 'data:' && /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(parsed.href)) {
+            return parsed.href;
+          }
+        } catch {}
+        return null;
+      };
+
+      const stripUnsafeAttrs = (el) => {
+        if (!el.attributes) return;
+        for (const attr of Array.from(el.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith('on') || name === 'style' || name === 'class' || name === 'srcdoc' || name === 'formaction' || name === 'ping') {
+            el.removeAttribute(attr.name);
+          }
+        }
+      };
+      stripUnsafeAttrs(clone);
+      clone.querySelectorAll('*').forEach(stripUnsafeAttrs);
+
       clone.querySelectorAll('img').forEach(img => {
         const lazySrc = img.getAttribute('data-src') || img.getAttribute('data-original');
-        const src = lazySrc || img.getAttribute('src');
-        if (src) {
-          try { img.src = new URL(src, location.href).href; } catch {}
+        const resolved = safeURL(lazySrc || img.getAttribute('src'), true);
+        if (resolved) {
+          img.setAttribute('src', resolved);
+        } else {
+          img.removeAttribute('src');
         }
-        if (lazySrc) img.removeAttribute('srcset');
-        img.removeAttribute('style');
+        img.removeAttribute('srcset');
         img.removeAttribute('width');
         img.removeAttribute('height');
       });
 
       clone.querySelectorAll('a[href]').forEach(a => {
-        try { a.href = new URL(a.getAttribute('href'), location.href).href; } catch {}
-      });
-
-      clone.querySelectorAll('*').forEach(el => {
-        el.removeAttribute('style');
-        el.removeAttribute('class');
+        const resolved = safeURL(a.getAttribute('href'), false);
+        if (resolved) {
+          a.setAttribute('href', resolved);
+        } else {
+          a.removeAttribute('href');
+        }
       });
 
       const cleanText = (clone.textContent || '').replace(/\s+/g, ' ').trim();
@@ -231,10 +249,9 @@ enum ReaderScripts {
       const metaLine = [site, byline, `${mins} min read`].filter(Boolean).join(' · ');
 
       const overlay = document.createElement('div');
-      overlay.id = '__pane_reader_overlay';
       overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;overflow-y:auto;-webkit-overflow-scrolling:touch;margin:0;padding:0;';
 
-      const shadow = overlay.attachShadow({ mode: 'open' });
+      const shadow = overlay.attachShadow({ mode: 'closed' });
       const style = document.createElement('style');
       style.id = '__pane_reader_style';
       style.textContent = `
@@ -360,6 +377,7 @@ enum ReaderScripts {
       window.__panePrevOverflow = document.documentElement.style.overflow;
       document.documentElement.style.overflow = 'hidden';
       document.documentElement.appendChild(overlay);
+      window.__paneReaderOverlay = overlay;
 
       window.__paneUpdateReaderStyle = (o) => {
         if (!o) return;
@@ -381,12 +399,13 @@ enum ReaderScripts {
     """#
 
     static let exit = #"""
-    const overlay = document.getElementById('__pane_reader_overlay');
+    const overlay = window.__paneReaderOverlay;
     if (overlay) {
       overlay.remove();
       document.documentElement.style.overflow = window.__panePrevOverflow || '';
       delete window.__panePrevOverflow;
       delete window.__paneUpdateReaderStyle;
+      delete window.__paneReaderOverlay;
       return true;
     }
     return false;

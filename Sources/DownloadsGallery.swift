@@ -3,6 +3,7 @@ import SwiftUI
 struct DownloadsContent: View {
     let folder: DownloadFolder?
     let openFolder: (DownloadFolder) -> Void
+    var initialFile: URL? = nil
 
     enum Filter: String, CaseIterable, Identifiable {
         case all = "All", photos = "Photos", videos = "Videos", files = "Files"
@@ -21,6 +22,8 @@ struct DownloadsContent: View {
     @State private var selecting = false
     @State private var selected: Set<URL> = []
     @State private var confirmDelete = false
+    @State private var deletingFile: URL?
+    @State private var openedInitialFile = false
     @State private var creating = false
     @State private var newName = ""
     @State private var renaming: DownloadFolder?
@@ -63,8 +66,9 @@ struct DownloadsContent: View {
     var body: some View {
         let files = visible
         let privateList = visiblePrivate
+        let isLockedFolder = folder.map { !store.downloads.isUnlocked($0) } ?? false
         Group {
-            if let folder, !store.downloads.isUnlocked(folder) {
+            if let folder, isLockedFolder {
                 ContentUnavailableView("Folder Locked", systemImage: "lock.fill", description: Text("Unlock to view downloads in \(folder.name)."))
             } else if grid {
                 gridContent(files, privateList: privateList)
@@ -73,21 +77,23 @@ struct DownloadsContent: View {
             }
         }
             .overlay {
-                if scoped.isEmpty && shownFolders.isEmpty && activeItems.isEmpty && privateList.isEmpty && !searching {
-                    ContentUnavailableView(
-                        filter == .all ? "No Downloads" : "No \(filter.rawValue)",
-                        systemImage: filter == .photos ? "photo" : (filter == .videos ? "film" : "arrow.down.circle"),
-                        description: Text(filter == .all ? "Files, videos, and images you save appear here." : "No \(filter.rawValue.lowercased()) saved yet.")
-                    )
-                } else if files.isEmpty && activeItems.isEmpty && privateList.isEmpty && (searching || shownFolders.isEmpty) {
-                    if searching {
-                        ContentUnavailableView.search(text: search)
-                    } else {
+                if !isLockedFolder {
+                    if scoped.isEmpty && shownFolders.isEmpty && activeItems.isEmpty && privateList.isEmpty && !searching {
                         ContentUnavailableView(
                             filter == .all ? "No Downloads" : "No \(filter.rawValue)",
-                            systemImage: filter == .photos ? "photo" : (filter == .videos ? "film" : "doc"),
-                            description: Text("No matching downloads here.")
+                            systemImage: filter == .photos ? "photo" : (filter == .videos ? "film" : "arrow.down.circle"),
+                            description: Text(filter == .all ? "Files, videos, and images you save appear here." : "No \(filter.rawValue.lowercased()) saved yet.")
                         )
+                    } else if files.isEmpty && activeItems.isEmpty && privateList.isEmpty && (searching || shownFolders.isEmpty) {
+                        if searching {
+                            ContentUnavailableView.search(text: search)
+                        } else {
+                            ContentUnavailableView(
+                                filter == .all ? "No Downloads" : "No \(filter.rawValue)",
+                                systemImage: filter == .photos ? "photo" : (filter == .videos ? "film" : "doc"),
+                                description: Text("No matching downloads here.")
+                            )
+                        }
                     }
                 }
             }
@@ -115,6 +121,17 @@ struct DownloadsContent: View {
                     selecting = false
                 }
             }
+            .confirmationDialog("Delete \(deletingFile?.lastPathComponent ?? "item")?", isPresented: Binding(
+                get: { deletingFile != nil },
+                set: { if !$0 { deletingFile = nil } }
+            ), titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    if let file = deletingFile {
+                        deletingFile = nil
+                        store.downloads.delete(file)
+                    }
+                }
+            }
             .onChange(of: files) { _, updated in
                 selected.formIntersection(updated)
             }
@@ -124,6 +141,10 @@ struct DownloadsContent: View {
             .onAppear {
                 store.downloads.refresh()
                 store.downloads.clearFinished()
+                if !openedInitialFile, let target = initialFile, FileManager.default.fileExists(atPath: target.path) {
+                    openedInitialFile = true
+                    tap(target, in: visible)
+                }
             }
     }
 
@@ -179,6 +200,7 @@ struct DownloadsContent: View {
         if selecting {
             ToolbarItem(placement: .bottomBar) {
                 ShareLink(items: Array(selected)) { Image(systemName: "square.and.arrow.up") }
+                    .accessibilityLabel("Share Selected")
                     .disabled(selected.isEmpty)
             }
             ToolbarSpacer(.flexible, placement: .bottomBar)
@@ -194,6 +216,7 @@ struct DownloadsContent: View {
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) {
                 Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash") }
+                    .accessibilityLabel("Delete Selected")
                     .disabled(selected.isEmpty)
             }
         }
@@ -208,10 +231,12 @@ struct DownloadsContent: View {
                 Text(item.name).lineLimit(1)
                 Spacer()
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
             .contentShape(.rect)
         }
         .tint(.primary)
+        .accessibilityLabel(item.isLocked ? "\(item.name), locked folder" : "\(item.name), folder")
         .contextMenu {
             Button { renameText = item.name; renaming = item } label: { Label("Rename", systemImage: "pencil") }
             Button { Task { await store.downloads.setLocked(item, !item.isLocked) } } label: {
@@ -270,7 +295,6 @@ struct DownloadsContent: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
                     ForEach(files, id: \.self) { file in
                         cell(file, in: files, isPrivateItem: false)
-                            .id("\(file.path)#\(store.downloads.compressing[file] != nil)")
                     }
                 }
                 if folder == nil, fileSharing {
@@ -306,7 +330,7 @@ struct DownloadsContent: View {
                         }
                         .tint(.primary)
                         .swipeActions {
-                            Button(role: .destructive) { store.downloads.delete(file) } label: { Label("Delete", systemImage: "trash") }
+                            Button(role: .destructive) { deletingFile = file } label: { Label("Delete", systemImage: "trash") }
                             ShareLink(item: file) { Label("Share", systemImage: "square.and.arrow.up") }.tint(.blue)
                         }
                     }
@@ -325,7 +349,7 @@ struct DownloadsContent: View {
                     .tint(.primary)
                     .contextMenu { fileActions(file) }
                     .swipeActions {
-                        Button(role: .destructive) { store.downloads.delete(file) } label: { Label("Delete", systemImage: "trash") }
+                        Button(role: .destructive) { deletingFile = file } label: { Label("Delete", systemImage: "trash") }
                         ShareLink(item: file) { Label("Share", systemImage: "square.and.arrow.up") }.tint(.blue)
                     }
                 }
@@ -345,6 +369,7 @@ struct DownloadsContent: View {
 
     private func cell(_ file: URL, in files: [URL], isPrivateItem: Bool = false) -> some View {
         let kind = MediaKind(file)
+        let kindLabel = kind == .video ? "Video" : (kind == .image ? "Image" : "File")
         return Button {
             if isPrivateItem {
                 if kind == .other { preview = file } else {
@@ -386,10 +411,12 @@ struct DownloadsContent: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("\(kindLabel): \(file.lastPathComponent)")
+        .accessibilityValue(!isPrivateItem && selecting ? (selected.contains(file) ? "Selected" : "Not selected") : "")
         .contextMenu {
             if isPrivateItem {
                 ShareLink(item: file) { Label("Share", systemImage: "square.and.arrow.up") }
-                Button(role: .destructive) { store.downloads.delete(file) } label: { Label("Delete", systemImage: "trash") }
+                Button(role: .destructive) { deletingFile = file } label: { Label("Delete", systemImage: "trash") }
             } else {
                 fileActions(file)
             }
@@ -404,7 +431,8 @@ struct DownloadsContent: View {
         switch MediaKind(file) {
         case .image, .video:
             let media = files.filter { MediaKind($0) != .other }
-            viewer = ViewerSession(items: media.map { ViewerItem(url: $0, kind: MediaKind($0), isLocal: true) }, index: media.firstIndex(of: file) ?? 0)
+            let list = media.contains(file) ? media : [file]
+            viewer = ViewerSession(items: list.map { ViewerItem(url: $0, kind: MediaKind($0), isLocal: true) }, index: list.firstIndex(of: file) ?? 0)
         case .other:
             preview = file
         }
@@ -509,7 +537,7 @@ struct DownloadsContent: View {
         if ["html", "htm", "pdf", "txt"].contains(file.pathExtension.lowercased()) {
             Button { store.newTab(url: file); dismiss() } label: { Label("Open in Pane", systemImage: "doc.text") }
         }
-        Button(role: .destructive) { store.downloads.delete(file) } label: { Label("Delete", systemImage: "trash") }
+        Button(role: .destructive) { deletingFile = file } label: { Label("Delete", systemImage: "trash") }
     }
 }
 
@@ -700,10 +728,12 @@ private struct FileRow: View {
 struct MediaView: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var media: PageMedia?
     @State private var viewer: ViewerSession?
 
     private var referer: URL? { store.activeTab?.url }
+    private var isPrivateTab: Bool { store.activeTab?.isPrivate ?? store.privateMode }
 
     var body: some View {
         NavigationStack {
@@ -748,10 +778,15 @@ struct MediaView: View {
                         .glassEffect(.regular, in: .capsule)
                         .padding(.top, 8)
                         .allowsHitTesting(false)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.spring(duration: 0.28, bounce: 0.05), value: store.toast)
+            .animation(reduceMotion ? .default : .spring(duration: 0.28, bounce: 0.05), value: store.toast)
+            .onChange(of: store.toast) { _, newValue in
+                if viewer == nil, let newValue {
+                    UIAccessibility.post(notification: .announcement, argument: newValue)
+                }
+            }
             .alert("Already Downloaded", isPresented: Binding(
                 get: { viewer == nil && !store.downloads.duplicatePrompts.isEmpty },
                 set: { if !$0 && !store.downloads.duplicatePrompts.isEmpty { store.downloads.resolveDuplicate(download: false) } }
@@ -779,11 +814,12 @@ struct MediaView: View {
         } label: {
             Color.clear
                 .frame(height: 104)
-                .overlay { RemoteThumb(url: url, referer: referer) }
+                .overlay { RemoteThumb(url: url, referer: referer, isPrivate: isPrivateTab) }
                 .clipShape(.rect(cornerRadius: 10))
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Image \(position + 1)")
         .contextMenu {
             if let url {
                 Button { save(url) } label: { Label("Download", systemImage: "arrow.down.to.line") }
@@ -811,9 +847,9 @@ struct MediaView: View {
                         .frame(width: 96, height: 58)
                         .overlay {
                             if let poster = video.poster.flatMap(URL.init(string:)) {
-                                RemoteThumb(url: poster, referer: referer)
+                                RemoteThumb(url: poster, referer: referer, isPrivate: isPrivateTab)
                             } else if !streaming {
-                                RemoteThumb(url: url, referer: referer, isVideo: true)
+                                RemoteThumb(url: url, referer: referer, isVideo: true, isPrivate: isPrivateTab)
                             } else {
                                 Rectangle().fill(.fill.tertiary)
                             }
@@ -859,7 +895,10 @@ struct MediaView: View {
     }
 
     private func scan() async {
-        guard let webView = store.activeTab?.webView else { return }
+        guard let webView = store.activeTab?.webView else {
+            media = PageMedia(videos: [], images: [])
+            return
+        }
         let json = (try? await webView.callAsyncJavaScript(Scripts.pageMedia, contentWorld: .defaultClient)) as? String
         media = json.flatMap { try? JSONDecoder().decode(PageMedia.self, from: Data($0.utf8)) } ?? PageMedia(videos: [], images: [])
     }

@@ -21,8 +21,10 @@ struct PageMenuSheet: View {
     private var isSecure: Bool { url?.scheme?.lowercased() == "https" }
     private var isLocalFile: Bool { url?.scheme?.lowercased() == "file" }
     private var canActOnPage: Bool { url != nil && tab.loadError == nil }
+    private var globalNetShieldEnabled: Bool { store.settings.blockTrackers || store.settings.blockThirdPartyCookies }
 
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
@@ -43,6 +45,7 @@ struct PageMenuSheet: View {
                         } label: {
                             Label("Ask Page", systemImage: "bubble.left")
                         }
+                        .disabled(!canActOnPage)
                     }
 
                     Button {
@@ -143,7 +146,7 @@ struct PageMenuSheet: View {
                 if let host {
                     Section {
                         Toggle(isOn: Binding(
-                            get: { !store.isNetShieldDisabled(for: host) },
+                            get: { globalNetShieldEnabled && !store.isNetShieldDisabled(for: host) },
                             set: { enabled in
                                 store.setNetShieldDisabled(!enabled, forHost: host, reload: tab)
                             }
@@ -151,6 +154,13 @@ struct PageMenuSheet: View {
                             Label("Net Shield Protection", systemImage: "shield")
                         }
                         .tint(.green)
+                        .disabled(!globalNetShieldEnabled)
+
+                        if !globalNetShieldEnabled {
+                            Text("Turn on Block Trackers or Block Third-Party Cookies in Settings to use Net Shield.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
 
                         Button {
                             onOpenSheet(.perSiteSettings)
@@ -199,7 +209,7 @@ struct PageMenuSheet: View {
                                 Image(systemName: isSecure ? "lock.fill" : "exclamationmark.triangle.fill")
                                     .font(.caption)
                                     .foregroundStyle(isSecure ? Color.secondary : .orange)
-                                    .accessibilityLabel(isSecure ? "HTTPS" : "Not Secure")
+                                    .accessibilityLabel(isSecure ? "Secure Connection" : "Not Secure")
                             }
                             Text(displayHost.isEmpty ? tab.displayTitle : displayHost)
                                 .font(.headline)
@@ -223,10 +233,13 @@ struct PageMenuSheet: View {
                     .glassEffect(.regular, in: .capsule)
                     .padding(.top, 12)
                     .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .animation(reduceMotion ? .default : .spring(duration: 0.28, bounce: 0.05), value: store.toast)
+        .onChange(of: store.toast) { _, newValue in
+            if let newValue { UIAccessibility.post(notification: .announcement, argument: newValue) }
+        }
         .confirmationDialog("Clear cookies and data for \(displayHost.isEmpty ? (host ?? "this site") : displayHost)?", isPresented: $confirmClearData, titleVisibility: .visible) {
             Button("Clear Cookies & Data", role: .destructive) {
                 if let host {
@@ -268,6 +281,7 @@ struct PageMenuSheet: View {
             }
             .accessibilityLabel(tab.isReaderMode ? "Hide Reader" : "Show Reader")
             .disabled(!canActOnPage)
+            .opacity(canActOnPage ? 1 : 0.4)
 
             Button {
                 onFindOnPage()
@@ -276,6 +290,7 @@ struct PageMenuSheet: View {
             }
             .accessibilityLabel("Find on Page")
             .disabled(!canActOnPage)
+            .opacity(canActOnPage ? 1 : 0.4)
 
             if let url {
                 Menu {
@@ -372,6 +387,7 @@ struct PageMenuSheet: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Zoom Out")
                 .disabled(zoom <= 0.51)
+                .opacity(zoom <= 0.51 ? 0.35 : 1)
 
                 Button {
                     store.stepZoom(for: tab, direction: 0)
@@ -394,6 +410,7 @@ struct PageMenuSheet: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Zoom In")
                 .disabled(zoom >= 2.99)
+                .opacity(zoom >= 2.99 ? 0.35 : 1)
             }
             .background(Color.primary.opacity(0.06), in: Capsule())
         }
@@ -404,7 +421,7 @@ struct PageMenuSheet: View {
         let maxScale = ReaderPreferences.scales.last ?? 1.65
         let fontLayout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout())
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
+            HStack(spacing: 4) {
                 ForEach(ReaderTheme.allCases) { theme in
                     let selected = store.reader.theme == theme
                     Button {
@@ -423,6 +440,8 @@ struct PageMenuSheet: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(theme.swatchTextColor)
                         }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(theme.label) Reader Theme")

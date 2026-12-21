@@ -175,7 +175,6 @@ struct BrowserView: View {
     @State private var stableBottomSafeArea: CGFloat = 0
     @State private var slidePageTransition = false
     @State private var swipeEdge: Edge = .trailing
-    @State private var compactHeight: CGFloat = 44
     @State private var compactBar = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var pageKeyboardVisible = false
@@ -249,7 +248,11 @@ struct BrowserView: View {
         .onChange(of: store.suggestionCache.revision) {
             if editing { _ = applyCachedSuggestions() }
         }
-        .task(id: query) { await loadRemoteSuggestions() }
+        .task(id: query) {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            await loadRemoteSuggestions()
+        }
         #if DEBUG
         .task {
             if let name = PaneDefaults.store.string(forKey: PaneDefaults.Key.sheet) {
@@ -887,8 +890,7 @@ struct BrowserView: View {
                     guard !store.isLocked, !switcherMotion.isPresented, sheet == nil else { return }
                     queueSheet(target)
                 }
-            },
-            onAskPage: queueAskPage
+            }
         )
     }
 
@@ -901,7 +903,7 @@ struct BrowserView: View {
                 if tab.canGoBack { tab.webView.goBack() } else {
                     swipeEdge = .leading
                     slidePageTransition = true
-                    withAnimation(.smooth(duration: 0.35)) {
+                    withAnimation(reduceMotion ? .default : .smooth(duration: 0.35)) {
                         store.goBack(in: tab)
                     } completion: {
                         slidePageTransition = false
@@ -950,7 +952,7 @@ struct BrowserView: View {
         .clipShape(.capsule)
         .contentShape(.capsule)
         .glassEffect(pillGlass, in: .capsule)
-        .overlay(alignment: .bottom) { progressLine }
+        .overlay(alignment: .bottom) { ProgressLineView(tab: tab) }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pillWidth = $0 }
         .highPriorityGesture(tabSwipe)
         .contextMenu {
@@ -1115,22 +1117,6 @@ struct BrowserView: View {
         }
     }
 
-    private var progressLine: some View {
-        let progress = tab?.progress ?? 0
-        let visible = (tab?.isLoading ?? false) && progress < 1
-        return GeometryReader { proxy in
-            Capsule()
-                .fill(.tint)
-                .frame(width: max(8, proxy.size.width * progress), height: 2.5)
-                .opacity(visible ? 1 : 0)
-                .animation(.easeOut(duration: 0.2), value: progress)
-                .animation(.easeOut(duration: 0.3), value: visible)
-        }
-        .frame(height: 2.5)
-        .padding(.horizontal, 22)
-        .allowsHitTesting(false)
-    }
-
     private var completion: String? {
         guard editing, !store.privateMode, !suppressCompletion, query != initialQuery else { return nil }
         return store.history.completion(for: query, extra: store.bookmarks.searchable.map(\.url))
@@ -1174,10 +1160,11 @@ struct BrowserView: View {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(.circle)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, -8)
                 .accessibilityLabel("Clear Address")
             }
         }
@@ -1531,8 +1518,7 @@ struct BrowserView: View {
                     guard !store.isLocked, !switcherMotion.isPresented, sheet == nil else { return }
                     queueSheet(target)
                 }
-            },
-            onAskPage: queueAskPage
+            }
         )
     }
 
@@ -1548,7 +1534,7 @@ struct BrowserView: View {
                 .padding(.top, switcherMotion.isOpen ? 62 : (store.settings.tabBarStyle == .top && !compactBar ? topBarHeight + 4 : 8))
                 .allowsHitTesting(false)
                 .onAppear { AccessibilityNotification.Announcement(message).post() }
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
         }
     }
 
@@ -1590,6 +1576,26 @@ struct BrowserView: View {
     }
 }
 
+private struct ProgressLineView: View {
+    let tab: BrowserTab?
+
+    var body: some View {
+        let progress = tab?.progress ?? 0
+        let visible = (tab?.isLoading ?? false) && progress < 1
+        GeometryReader { proxy in
+            Capsule()
+                .fill(.tint)
+                .frame(width: max(8, proxy.size.width * progress), height: 2.5)
+                .opacity(visible ? 1 : 0)
+                .animation(.easeOut(duration: 0.2), value: progress)
+                .animation(.easeOut(duration: 0.3), value: visible)
+        }
+        .frame(height: 2.5)
+        .padding(.horizontal, 22)
+        .allowsHitTesting(false)
+    }
+}
+
 struct CircleButton: View {
     let systemName: String
     var disabled = false
@@ -1626,23 +1632,55 @@ struct NavIconButton: View {
     }
 }
 
+private nonisolated enum FaviconCache {
+    nonisolated(unsafe) private static let memory: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 250
+        return cache
+    }()
+
+    static func cached(for host: String) -> UIImage? {
+        guard !host.isEmpty else { return nil }
+        return memory.object(forKey: host as NSString)
+    }
+
+    @concurrent static func load(host: String) async -> UIImage? {
+        guard !host.isEmpty else { return nil }
+        if let hit = memory.object(forKey: host as NSString) { return hit }
+        guard let encoded = host.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let iconURL = URL(string: "https://www.google.com/s2/favicons?domain=\(encoded)&sz=128") else {
+            return nil
+        }
+        var request = URLRequest(url: iconURL)
+        request.timeoutInterval = 8
+        guard let (data, response) = try? await ProfileStorage.anonymousNetwork.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count <= 512 * 1024,
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        memory.setObject(image, forKey: host as NSString)
+        return image
+    }
+}
+
 struct Favicon: View {
     let url: URL
     var size: CGFloat = 32
     var cachedOnly = false
+    @State private var loaded: UIImage?
+    @State private var loadedHost = ""
 
     var body: some View {
         let scheme = url.scheme?.lowercased() ?? ""
-        let rawHost = (scheme == "http" || scheme == "https") ? (url.host() ?? "") : ""
+        let rawHost = (scheme == "http" || scheme == "https") ? (url.host()?.lowercased() ?? "") : ""
         let cleanHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
-        let icon: URL? = rawHost.isEmpty ? nil : rawHost.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap {
-            URL(string: "https://www.google.com/s2/favicons?domain=\($0)&sz=128")
-        }
-        AsyncImage(url: cachedOnly ? nil : icon) { image in
-            image.resizable().scaledToFit().padding(size * 0.14)
-        } placeholder: {
-            if cachedOnly, let icon, let data = URLCache.shared.cachedResponse(for: URLRequest(url: icon))?.data,
-               let image = UIImage(data: data) {
+        let cached = FaviconCache.cached(for: rawHost)
+        let image = (loadedHost == rawHost ? loaded : nil) ?? cached
+
+        Group {
+            if let image {
                 Image(uiImage: image).resizable().scaledToFit().padding(size * 0.14)
             } else {
                 let fallback = cleanHost.isEmpty ? (url.isFileURL ? url.lastPathComponent : (url.scheme ?? "?")) : cleanHost
@@ -1653,6 +1691,20 @@ struct Favicon: View {
         }
         .frame(width: size, height: size)
         .background(.fill.tertiary, in: .rect(cornerRadius: size * 0.26))
+        .accessibilityHidden(true)
+        .task(id: "\(rawHost)#\(cachedOnly)") {
+            loadedHost = rawHost
+            if let hit = FaviconCache.cached(for: rawHost) {
+                loaded = hit
+                return
+            }
+            loaded = nil
+            guard !cachedOnly, !rawHost.isEmpty else { return }
+            let fetched = await FaviconCache.load(host: rawHost)
+            if !Task.isCancelled, loadedHost == rawHost {
+                loaded = fetched
+            }
+        }
     }
 }
 
@@ -2024,12 +2076,13 @@ private struct SwitcherRevealLayer: View {
     let dismiss: () -> Void
 
     var body: some View {
-        // Keep the lazy grid measured so the first drag doesn't construct the switcher.
-        TabsView(overview: motion.isOpen || reduceMotion ? 1 : 0, isOpen: motion.isOpen, presenting: motion.isPresented, dismiss: dismiss)
-            .onPreferenceChange(TabPreviewFrames.self) { motion.previews = $0 }
-            .opacity(motion.isOpen ? 1 : 0)
-            .allowsHitTesting(motion.isOpen)
-            .accessibilityHidden(!motion.isOpen)
+        if motion.isOpen || motion.isPresented || motion.lift > 0 {
+            TabsView(overview: motion.isOpen || reduceMotion ? 1 : 0, isOpen: motion.isOpen, presenting: motion.isPresented, dismiss: dismiss)
+                .onPreferenceChange(TabPreviewFrames.self) { motion.previews = $0 }
+                .opacity(motion.isOpen ? 1 : 0)
+                .allowsHitTesting(motion.isOpen)
+                .accessibilityHidden(!motion.isOpen)
+        }
     }
 }
 
@@ -2210,7 +2263,6 @@ private struct ClassicToolbarView: View {
     let onOpenTabs: () -> Void
     let onNewTab: () -> Void
     let onOpenSheet: (BrowserSheet) -> Void
-    let onAskPage: (BrowserTab) -> Void
 
     private var tab: BrowserTab? { store.activeTab }
 
@@ -2277,8 +2329,7 @@ private struct ClassicToolbarView: View {
                 isCircleGlass: false,
                 onNewTab: onNewTab,
                 onOpenSwitcher: onOpenTabs,
-                onOpenSheet: onOpenSheet,
-                onAskPage: onAskPage
+                onOpenSheet: onOpenSheet
             )
         }
         .padding(.horizontal, 6)
@@ -2305,7 +2356,6 @@ private struct BrowserMoreMenu: View {
     let onNewTab: () -> Void
     let onOpenSwitcher: () -> Void
     let onOpenSheet: (BrowserSheet) -> Void
-    let onAskPage: (BrowserTab) -> Void
 
     private var tab: BrowserTab? { store.activeTab }
 

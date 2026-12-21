@@ -3,12 +3,14 @@ import WebKit
 
 final class PageTracer: NSObject, WKNavigationDelegate {
     let webView: WKWebView
+    private weak var store: BrowserStore?
     private var continuation: CheckedContinuation<URL?, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var finishTask: Task<Void, Never>?
     private var finished = false
 
-    init(configuration: WKWebViewConfiguration) {
+    init(configuration: WKWebViewConfiguration, store: BrowserStore?) {
+        self.store = store
         webView = WKWebView(frame: CGRect(x: -2000, y: 0, width: 402, height: 874), configuration: configuration)
         super.init()
         webView.navigationDelegate = self
@@ -16,18 +18,36 @@ final class PageTracer: NSObject, WKNavigationDelegate {
         webView.isUserInteractionEnabled = false
     }
 
+    func stop() {
+        finish(nil)
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.removeFromSuperview()
+    }
+
     func trace(_ url: URL) async -> URL? {
         UIApplication.shared.topViewController?.view.window?.addSubview(webView)
         webView.load(URLRequest(url: url))
-        let result = await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            timeoutTask = Task {
-                try? await Task.sleep(for: .seconds(25))
-                guard !Task.isCancelled else { return }
-                self.finish(nil)
+        let result: URL? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if self.finished {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.continuation = continuation
+                self.timeoutTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(25))
+                    guard !Task.isCancelled else { return }
+                    self?.finish(nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.stop()
             }
         }
         webView.stopLoading()
+        webView.navigationDelegate = nil
         webView.removeFromSuperview()
         return result
     }
@@ -43,15 +63,44 @@ final class PageTracer: NSObject, WKNavigationDelegate {
         continuation = nil
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme) else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        if let store {
+            store.settings.apply(to: preferences)
+            if store.isJavaScriptDisabled(for: url) {
+                preferences.allowsContentJavaScript = false
+            }
+            if scheme == "http", store.settings.httpsOnly,
+               navigationAction.targetFrame?.isMainFrame ?? true,
+               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                comps.scheme = "https"
+                if let upgraded = comps.url {
+                    decisionHandler(.cancel, preferences)
+                    webView.load(URLRequest(url: upgraded))
+                    return
+                }
+            }
+        }
+        decisionHandler(.allow, preferences)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         finishTask?.cancel()
-        finishTask = Task {
+        finishTask = Task { [weak self] in
             for delay in [1.2, 2.5, 4.0] {
                 try? await Task.sleep(for: .seconds(delay))
-                guard !Task.isCancelled, !finished else { return }
-                if let best = await bestMedia() { return finish(best) }
+                guard let self, !Task.isCancelled, !self.finished else { return }
+                if let best = await self.bestMedia() {
+                    self.finish(best)
+                    return
+                }
             }
-            if !Task.isCancelled { finish(nil) }
+            if let self, !Task.isCancelled { self.finish(nil) }
         }
     }
 
@@ -130,18 +179,24 @@ final class PageTracer: NSObject, WKNavigationDelegate {
 
 extension BrowserStore {
     func traceAndSave(_ link: URL, to destination: SaveDestination, from tab: BrowserTab) {
-        let tracer = PageTracer(configuration: tab.webView.configuration)
+        let tracer = PageTracer(configuration: tab.webView.configuration, store: self)
         activeTracers.append(tracer)
-        showToast("Tracing page…")
-        Task {
-            guard let media = await tracer.trace(link) else {
-                showToast("Couldn't find an image on that page")
-                activeTracers.removeAll { $0 === tracer }
+        showToast("Finding full-size image…")
+        Task { [weak self] in
+            let media = await tracer.trace(link)
+            guard let self, self.activeTracers.contains(where: { $0 === tracer }) else {
+                tracer.stop()
                 return
             }
-            saveMedia(media, to: destination, in: tracer.webView)
+            guard let media else {
+                self.showToast("Couldn't find an image on that page")
+                self.activeTracers.removeAll { $0 === tracer }
+                return
+            }
+            self.saveMedia(media, to: destination, in: tracer.webView)
             try? await Task.sleep(for: .seconds(30))
-            activeTracers.removeAll { $0 === tracer }
+            tracer.stop()
+            self.activeTracers.removeAll { $0 === tracer }
         }
     }
 }

@@ -101,16 +101,21 @@ extension BrowserStore {
     }
 
     func wipeSessionAndFiles() async {
+        let id = profileID
         await withCheckedContinuation { continuation in
             Self.sessionQueue.async {
-                Paths.wipeAll()
+                Paths.wipeAll(for: id)
                 continuation.resume()
             }
         }
     }
 
     func restoreSession() -> Bool {
-        guard let data = try? Data(contentsOf: sessionURL) else { return false }
+        let url = sessionURL
+        let data: Data? = Self.sessionQueue.sync {
+            try? Data(contentsOf: url)
+        }
+        guard let data else { return false }
         let session: SavedSession?
         if let versioned = try? JSONDecoder().decode(SessionData.self, from: data) {
             session = versioned.session

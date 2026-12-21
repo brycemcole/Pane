@@ -6,6 +6,7 @@ struct ExtensionRecord: Codable, Hashable {
     var id: String
     var enabled = true
     var granted: Bool?
+    var allowInPrivateBrowsing: Bool?
 }
 
 @Observable
@@ -13,6 +14,7 @@ final class InstalledExtension: Identifiable {
     let id: String
     var enabled: Bool
     var granted: Bool?
+    var allowInPrivateBrowsing: Bool
     var name: String
     var version = ""
     var summary = ""
@@ -24,6 +26,7 @@ final class InstalledExtension: Identifiable {
         id = record.id
         enabled = record.enabled
         granted = record.granted
+        allowInPrivateBrowsing = record.allowInPrivateBrowsing ?? false
         name = record.id
     }
 }
@@ -57,6 +60,7 @@ final class ExtensionManager: NSObject {
     @ObservationIgnored private var permissionQueue: [PermissionRequest] = []
     @ObservationIgnored private let recordsURL = Paths.support.appending(path: "extensions.json")
     @ObservationIgnored private let extensionsDirectory = Paths.extensions
+    @ObservationIgnored private static let maxPackageBytes = 64 * 1024 * 1024
 
     override init() {
         let configuration = WKWebExtensionController.Configuration(identifier: ProfileStorage.activeID ?? UUID(uuidString: "8E0B7F1C-3D2A-4C5B-9F61-2B7A4E0D9C11")!)
@@ -92,8 +96,9 @@ final class ExtensionManager: NSObject {
         installing.insert(id)
         defer { installing.remove(id) }
         do {
-            let (data, response) = try await ProfileStorage.anonymousNetwork.data(from: CRX.downloadURL(for: id))
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 || data.isEmpty {
+            let downloadURL = try CRX.downloadURL(for: id)
+            let (data, response) = try await ProfileStorage.anonymousNetwork.data(from: downloadURL)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 || data.isEmpty || data.count > Self.maxPackageBytes {
                 throw CRX.InvalidPackage()
             }
             try await installZip(CRX.zipData(from: data), id: id)
@@ -105,9 +110,17 @@ final class ExtensionManager: NSObject {
     func installPackage(at url: URL) async {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let id = CRX.chromeID(from: url.deletingPathExtension().lastPathComponent) ?? "local-\(UUID().uuidString.prefix(8).lowercased())"
+        guard !installing.contains(id) else { return }
+        installing.insert(id)
+        defer { installing.remove(id) }
         do {
+            let values = try url.resourceValues(forKeys: [.fileSizeKey])
+            if let size = values.fileSize, size > Self.maxPackageBytes {
+                throw CRX.InvalidPackage()
+            }
             let data = try Data(contentsOf: url)
-            let id = CRX.chromeID(from: url.deletingPathExtension().lastPathComponent) ?? "local-\(UUID().uuidString.prefix(8).lowercased())"
+            guard data.count <= Self.maxPackageBytes else { throw CRX.InvalidPackage() }
             try await installZip(CRX.zipData(from: data), id: id)
         } catch {
             message = "Couldn't install: \(error.localizedDescription)"
@@ -115,26 +128,25 @@ final class ExtensionManager: NSObject {
     }
 
     private func installZip(_ zip: Data, id: String) async throws {
-        if let existing = installed.first(where: { $0.id == id }) { remove(existing) }
-        try await Self.unpack(zip, to: folderURL(id))
-        await load(ExtensionRecord(id: id, granted: false), loadIntoController: false)
-        guard let item = installed.first(where: { $0.id == id }), let context = item.context else {
-            try? FileManager.default.removeItem(at: folderURL(id))
-            return
-        }
-        guard await confirmInstall(context.webExtension) else {
-            remove(item)
-            return
-        }
-        grantRequested(context.webExtension, in: context)
-        item.granted = true
-        if item.enabled {
-            try controller.load(context)
-            if context.webExtension.hasBackgroundContent {
-                try? await context.loadBackgroundContent()
+        let staging = extensionsDirectory.appending(path: ".staging-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try await Self.unpack(zip, to: staging)
+        let webExtension = try await WKWebExtension(resourceBaseURL: staging)
+        guard await confirmInstall(webExtension) else { return }
+
+        let target = folderURL(id)
+        if let existing = installed.first(where: { $0.id == id }) {
+            if let existingContext = existing.context, existingContext.isLoaded {
+                try? controller.unload(existingContext)
             }
+            installed.removeAll { $0.id == id }
         }
-        item.problems = (context.webExtension.errors + context.errors).map(\.localizedDescription)
+        try? FileManager.default.removeItem(at: target)
+        try FileManager.default.moveItem(at: staging, to: target)
+
+        let record = ExtensionRecord(id: id, enabled: true, granted: true, allowInPrivateBrowsing: false)
+        await load(record, loadIntoController: true)
+        guard let item = installed.first(where: { $0.id == id }) else { return }
         saveRecords()
         store?.showToast("Installed \(item.name)")
     }
@@ -208,7 +220,7 @@ final class ExtensionManager: NSObject {
             let webExtension = try await WKWebExtension(resourceBaseURL: folder)
             let context = WKWebExtensionContext(for: webExtension)
             context.uniqueIdentifier = record.id
-            context.hasAccessToPrivateData = true
+            context.hasAccessToPrivateData = record.allowInPrivateBrowsing ?? false
             #if DEBUG
             context.isInspectable = true
             #endif
@@ -219,6 +231,7 @@ final class ExtensionManager: NSObject {
                 return item
             }()
             item.context = context
+            item.allowInPrivateBrowsing = record.allowInPrivateBrowsing ?? false
             item.name = webExtension.displayName ?? record.id
             item.version = webExtension.displayVersion ?? webExtension.version ?? ""
             item.summary = webExtension.displayDescription ?? ""
@@ -255,8 +268,9 @@ final class ExtensionManager: NSObject {
         var lines: [String] = []
         if everywhere { lines.append("Access to all websites") } else if !patterns.isEmpty { lines.append("Access to: " + patterns.map(\.string).sorted().joined(separator: ", ")) }
         if !permissions.isEmpty { lines.append("Permissions: " + permissions.joined(separator: ", ")) }
+        lines.append("Off in Private Browsing by default.")
         return await withCheckedContinuation { continuation in
-            ask("Add \(name)?", lines.isEmpty ? "It requests no special access." : lines.joined(separator: "\n")) { continuation.resume(returning: $0) }
+            ask("Add \(name)?", lines.joined(separator: "\n")) { continuation.resume(returning: $0) }
         }
     }
 
@@ -280,6 +294,12 @@ final class ExtensionManager: NSObject {
         } catch {
             message = error.localizedDescription
         }
+    }
+
+    func setAllowInPrivateBrowsing(_ item: InstalledExtension, _ allow: Bool) {
+        item.allowInPrivateBrowsing = allow
+        item.context?.hasAccessToPrivateData = allow
+        saveRecords()
     }
 
     func shutdown() {
@@ -309,7 +329,7 @@ final class ExtensionManager: NSObject {
     }
 
     func performAction(_ item: InstalledExtension) {
-        guard let context = item.context else { return }
+        guard item.enabled, let context = item.context, context.isLoaded else { return }
         let action = context.action(for: store?.activeTab)
         if action?.presentsPopup != true, let url = context.optionsPageURL {
             store?.newTab(url: url)
@@ -332,7 +352,9 @@ final class ExtensionManager: NSObject {
     }
 
     private func saveRecords() {
-        let records = installed.map { ExtensionRecord(id: $0.id, enabled: $0.enabled, granted: $0.granted) }
+        let records = installed.map {
+            ExtensionRecord(id: $0.id, enabled: $0.enabled, granted: $0.granted, allowInPrivateBrowsing: $0.allowInPrivateBrowsing)
+        }
         if let data = try? JSONEncoder().encode(records) {
             safeWrite(data, to: recordsURL)
         }
@@ -358,7 +380,11 @@ final class ExtensionManager: NSObject {
         if !permissionQueue.isEmpty {
             let next = permissionQueue.removeFirst()
             Task { @MainActor in
-                self.permissionRequest = next
+                if self.permissionRequest == nil {
+                    self.permissionRequest = next
+                } else {
+                    self.permissionQueue.insert(next, at: 0)
+                }
             }
         }
     }

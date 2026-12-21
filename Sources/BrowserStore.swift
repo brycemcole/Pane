@@ -4,7 +4,7 @@ import WebKit
 
 enum SaveDestination { case photos, downloads }
 
-struct TabGroup: Codable, Identifiable, Hashable {
+nonisolated struct TabGroup: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var name: String
     var symbol: String = "square.stack"
@@ -42,9 +42,12 @@ final class BrowserStore: NSObject {
     let history = HistoryStore()
     let downloads = DownloadManager()
     let extensions = ExtensionManager()
+    @ObservationIgnored private var isActivated = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored var sessionSaveTask: Task<Void, Never>?
     @ObservationIgnored private var startupTask: Task<Void, Never>?
+    @ObservationIgnored private var clearOnExitBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private let tabGroupsQueue = DispatchQueue(label: "com.bryce.pane.tabGroups", qos: .utility)
     @ObservationIgnored let sessionURL = Paths.support.appending(path: "session.json")
     @ObservationIgnored private let tabGroupsURL = Paths.support.appending(path: "tab-groups.json")
     @ObservationIgnored let profileID = ProfileStorage.activeID
@@ -59,7 +62,11 @@ final class BrowserStore: NSObject {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\(desktopChromeMajorVersion).0.0.0 Safari/537.36"
     }
 
-    override init() {
+    override convenience init() {
+        self.init(deferActivation: false)
+    }
+
+    init(deferActivation: Bool) {
         let d = PaneDefaults.store
         desktopHosts = Set((d.stringArray(forKey: PaneDefaults.Key.desktopHosts) ?? []).map { $0.lowercased() })
         readerModeHosts = Set((d.stringArray(forKey: PaneDefaults.Key.readerModeHosts) ?? []).map { $0.lowercased() })
@@ -67,7 +74,10 @@ final class BrowserStore: NSObject {
         popupsAllowedHosts = Set((d.stringArray(forKey: PaneDefaults.Key.popupsAllowedHosts) ?? []).map { $0.lowercased() })
         javaScriptDisabledHosts = Set((d.stringArray(forKey: PaneDefaults.Key.javaScriptDisabledHosts) ?? []).map { $0.lowercased() })
         let savedZoom = d.dictionary(forKey: PaneDefaults.Key.pageZoom) as? [String: Double] ?? [:]
-        pageZoomByHost = Dictionary(uniqueKeysWithValues: savedZoom.map { ($0.key.lowercased(), $0.value) })
+        pageZoomByHost = savedZoom.reduce(into: [:]) { zoom, entry in
+            let host = entry.key.lowercased()
+            zoom[host] = savedZoom[host] ?? entry.value
+        }
         super.init()
         loadTabGroups()
         isLocked = settings.appLock
@@ -75,6 +85,14 @@ final class BrowserStore: NSObject {
         history.isHidden = { [bookmarks] in bookmarks.isHiddenInSearch($0) }
         extensions.store = self
         extensions.controller.didOpenWindow(self)
+        if !deferActivation {
+            activateIfNeeded()
+        }
+    }
+
+    func activateIfNeeded() {
+        guard !isActivated else { return }
+        isActivated = true
         if settings.clearOnExit || !restoreSession() {
             newTab()
         } else {
@@ -95,6 +113,19 @@ final class BrowserStore: NSObject {
             activeTab?.restoreIfNeeded()
             await refreshNetShieldIfNeeded()
         }
+    }
+
+    private func stopAllTracers() {
+        let tracers = activeTracers
+        activeTracers.removeAll()
+        for tracer in tracers { tracer.stop() }
+    }
+
+    private func endClearOnExitBackgroundTask() {
+        guard clearOnExitBackgroundTask != .invalid else { return }
+        let id = clearOnExitBackgroundTask
+        clearOnExitBackgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
     }
 
     @ObservationIgnored private lazy var touchRelay = TouchRelay(store: self)
@@ -337,8 +368,12 @@ final class BrowserStore: NSObject {
     }
 
     private func saveTabGroups() {
-        if let data = try? JSONEncoder().encode(tabGroups) {
-            safeWrite(data, to: tabGroupsURL)
+        let snapshot = tabGroups
+        let url = tabGroupsURL
+        tabGroupsQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                safeWrite(data, to: url)
+            }
         }
     }
 
@@ -351,6 +386,7 @@ final class BrowserStore: NSObject {
             if activeTab?.isPrivate == true { activeTab = nil }
             for tab in tabs where tab.isPrivate { close(tab) }
             privateConfiguration = nil
+            trustedCertHosts.removeAll()
             elementRules.clearPrivate()
             suggestionCache.clearPrivate()
             cleanupPrivateDownloads()
@@ -512,7 +548,7 @@ final class BrowserStore: NSObject {
         let key = host.lowercased()
         desktopHosts.remove(key)
         readerModeHosts.remove(key)
-        netShieldDisabledHosts.remove(key)
+        netShieldDisabledHosts = netShieldDisabledHosts.filter { !($0 == key || key.hasSuffix("." + $0)) }
         popupsAllowedHosts.remove(key)
         javaScriptDisabledHosts.remove(key)
         PaneDefaults.store.set(Array(desktopHosts), forKey: PaneDefaults.Key.desktopHosts)
@@ -579,14 +615,12 @@ final class BrowserStore: NSObject {
         let fallbackTitle = tab.displayTitle
         Task {
             let excerptScript = """
-            (function() {
-                const m = document.querySelector('meta[property="og:description"], meta[name="description"]');
-                if (m && m.content) return m.content.trim().slice(0, 220);
-                const p = document.querySelector('article p, main p, p');
-                return p ? (p.innerText || '').trim().slice(0, 220) : '';
-            })();
+            const m = document.querySelector('meta[property="og:description"], meta[name="description"]');
+            if (m && m.content) return m.content.trim().slice(0, 220);
+            const p = document.querySelector('article p, main p, p');
+            return p ? (p.innerText || '').trim().slice(0, 220) : '';
             """
-            let excerpt = (try? await tab.webView.evaluateJavaScript(excerptScript) as? String) ?? ""
+            let excerpt = (try? await tab.webView.callAsyncJavaScript(excerptScript, contentWorld: .defaultClient) as? String) ?? ""
             readingList.add(url: url, title: fallbackTitle, excerpt: excerpt)
             showToast("Added to Reading List")
         }
@@ -603,8 +637,12 @@ final class BrowserStore: NSObject {
             suggestionCache.clear(since: date)
         }
         if includeWebsiteData {
+            trustedCertHosts.removeAll()
             cleanupPrivateDownloads()
-            if date == .distantPast { MediaDiskCache.clearAll() }
+            if date == .distantPast {
+                MediaDiskCache.clearAll(profileID: profileID)
+                SiteInfoStore.shared.clearAll(profileID: profileID)
+            }
             await ProfileStorage.websiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: date)
         }
         if announce { showToast(includeWebsiteData ? "History and website data cleared" : "History cleared") }
@@ -619,20 +657,27 @@ final class BrowserStore: NSObject {
         toastTask = nil
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
+        stopAllTracers()
+        endClearOnExitBackgroundTask()
+        history.flush()
         saveSession()
         bookmarks.lockAll()
         downloads.lockAll()
         downloads.shutdownForProfileSwitch()
         translationCache.flush()
         suggestionCache.flush()
+        SiteInfoStore.shared.clearMemory()
         let currentTabs = tabs
         for tab in currentTabs {
             tab.stopInspecting()
             tab.webView.stopLoading()
             tab.webView.navigationDelegate = nil
             tab.webView.uiDelegate = nil
-            tab.webView.configuration.userContentController.removeAllScriptMessageHandlers()
-            tab.webView.configuration.userContentController.removeAllUserScripts()
+            let controller = tab.webView.configuration.userContentController
+            controller.removeAllScriptMessageHandlers()
+            controller.removeAllScriptMessageHandlers(from: .defaultClient)
+            controller.removeAllScriptMessageHandlers(from: PageInspectorScript.world)
+            controller.removeAllUserScripts()
             extensions.controller.didCloseTab(tab, windowIsClosing: true)
             tab.webView.removeFromSuperview()
         }
@@ -653,9 +698,19 @@ final class BrowserStore: NSObject {
         toastTask = nil
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
+        stopAllTracers()
+        endClearOnExitBackgroundTask()
         for tab in tabs {
+            tab.stopInspecting()
             tab.webView.stopLoading()
+            tab.webView.navigationDelegate = nil
+            tab.webView.uiDelegate = nil
+            let controller = tab.webView.configuration.userContentController
+            controller.removeAllScriptMessageHandlers()
+            controller.removeAllScriptMessageHandlers(from: .defaultClient)
+            controller.removeAllScriptMessageHandlers(from: PageInspectorScript.world)
             extensions.controller.didCloseTab(tab, windowIsClosing: true)
+            tab.webView.removeFromSuperview()
         }
         tabs = []
         activeTab = nil
@@ -663,6 +718,7 @@ final class BrowserStore: NSObject {
         tabGroups = []
         activeGroupID = nil
         privateMode = false
+        standardConfiguration = nil
         privateConfiguration = nil
         desktopHosts = []
         readerModeHosts = []
@@ -686,7 +742,8 @@ final class BrowserStore: NSObject {
         await ProfileStorage.websiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
         HTTPCookieStorage.shared.removeCookies(since: .distantPast)
         URLCache.shared.removeAllCachedResponses()
-        MediaDiskCache.clearAll()
+        MediaDiskCache.clearAll(profileID: profileID)
+        SiteInfoStore.shared.clearAll(profileID: profileID)
         await wipeSessionAndFiles()
         downloads.refresh()
         await applyContentRules()
@@ -702,6 +759,7 @@ final class BrowserStore: NSObject {
             bookmarks.lockAll()
             downloads.lockAll()
             downloads.suspendCompressions()
+            history.flush()
             translationCache.flush()
             suggestionCache.flush()
             saveSession()
@@ -710,21 +768,31 @@ final class BrowserStore: NSObject {
                 unlockAttemptedInSession = false
             }
             if settings.clearOnExit {
+                stopAllTracers()
                 if privateMode { setPrivateMode(false) }
                 for tab in tabs where tab.isPrivate { close(tab) }
                 let clearIDs = tabs
                 for tab in clearIDs {
+                    tab.stopInspecting()
                     tab.webView.stopLoading()
+                    tab.webView.navigationDelegate = nil
+                    tab.webView.uiDelegate = nil
                     extensions.controller.didCloseTab(tab, windowIsClosing: false)
                 }
                 tabs.removeAll()
                 activeTab = nil
                 recentlyClosed.removeAll()
                 newTab()
-                let bgTask = UIApplication.shared.beginBackgroundTask(withName: "Pane clear on exit")
-                Task {
+                endClearOnExitBackgroundTask()
+                clearOnExitBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Pane clear on exit") { [weak self] in
+                    Task { @MainActor in
+                        self?.endClearOnExitBackgroundTask()
+                    }
+                }
+                Task { [weak self] in
+                    guard let self else { return }
                     await clearHistory(since: .distantPast, includeWebsiteData: true, announce: false)
-                    if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
+                    endClearOnExitBackgroundTask()
                 }
             }
         case .active:
