@@ -1,0 +1,82 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.95686,0.74510,0.58824,1.00000",
+          "srgb:0.83922,0.49804,0.40392,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.3,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.7,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.33333,0.19216,0.17647,1.00000",
+          "srgb:0.14902,0.09020,0.12549,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.3,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.7,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "Layer1.svg",
+          "name": "Fold"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.55
+      },
+      "specular": true
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "Layer2.svg",
+          "name": "Page"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.55
+      },
+      "specular": true
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

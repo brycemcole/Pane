@@ -1,0 +1,877 @@
+import Combine
+import Observation
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
+import WebKit
+
+final class TouchLocationRecognizer: UIGestureRecognizer {
+    var onBegan: ((CGPoint) -> Void)?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if touches.count == 1, let touch = touches.first, let view { onBegan?(touch.location(in: view)) }
+        state = .failed
+    }
+}
+
+struct PageLoadError: Equatable {
+    let title: String
+    let message: String
+    let failingURL: URL?
+    let isCertificateError: Bool
+    let isOffline: Bool
+
+    var host: String? { failingURL?.host() }
+}
+
+@Observable
+final class BrowserTab: NSObject, Identifiable {
+    let id = UUID()
+    var pageChat = PageChat()
+    var canAsk: Bool { url?.scheme == "https" || url?.scheme == "http" }
+    var translationPage: UUID?
+    var showOriginal = false
+    var hasTranslation = false
+    var isReaderMode = false
+    var isPinned = false
+    var groupID: UUID?
+    var lastAccessed = Date.now
+    var isMuted = false
+    var loadError: PageLoadError?
+    @ObservationIgnored let webView: WKWebView
+    @ObservationIgnored weak var store: BrowserStore?
+    @ObservationIgnored weak var opener: BrowserTab?
+    @ObservationIgnored private var mainFrameMethod = "GET"
+    var title = ""
+    var url: URL? {
+        didSet {
+            guard oldValue != url else { return }
+            if !hasCommittedPage || oldValue?.host() != url?.host() {
+                pageChat = PageChat()
+            }
+            previewID = UUID()
+            snapshotTask?.cancel()
+            startPageSnapshot = nil
+            if url == nil { snapshot = nil }
+            if oldValue != nil, !isPrivate { store?.scheduleSessionSave() }
+        }
+    }
+    @ObservationIgnored private var securityScopedURL: URL?
+    @ObservationIgnored private var touchSnapshotToken = 0
+    @ObservationIgnored var previewID = UUID()
+    @ObservationIgnored private var captureNumber = 0
+    @ObservationIgnored private var acceptedCapture = 0
+    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+    private(set) var hasCommittedPage = false
+    var progress: Double = 0
+    var isLoading = false
+    var canGoBack = false
+    var canGoForward = false
+    var snapshot: UIImage?
+    var startPageSnapshot: UIImage?
+    var inspector: PageInspector?
+    @ObservationIgnored private var observations: [AnyCancellable] = []
+    @ObservationIgnored var lastTouch: [String: Any]?
+    @ObservationIgnored private var menuLocation = CGPoint.zero
+    @ObservationIgnored private var menuPreviewRect: CGRect?
+    @ObservationIgnored private var touchSnapshot: UIImage?
+    @ObservationIgnored private var touchSnapshotRect: CGRect?
+    @ObservationIgnored private var touchPoint = CGPoint.zero
+    @ObservationIgnored private var touchRect: CGRect?
+    @ObservationIgnored private var menuSnapshot: UIImage?
+    @ObservationIgnored private var previewView: UIImageView?
+    @ObservationIgnored private var previewAnchor: UIView?
+
+    init(store: BrowserStore, configuration: WKWebViewConfiguration) {
+        self.store = store
+        let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds ?? CGRect(x: 0, y: 0, width: 402, height: 874)
+        store.configurePageInspector(configuration.userContentController)
+        webView = WKWebView(frame: screen, configuration: configuration)
+        super.init()
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = store.settings.swipeNavigation
+        #if DEBUG
+        webView.isInspectable = true
+        #endif
+        webView.isFindInteractionEnabled = true
+        let refresh = UIRefreshControl()
+        refresh.addTarget(self, action: #selector(pullToRefresh(_:)), for: .valueChanged)
+        webView.scrollView.refreshControl = refresh
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.keyboardDismissMode = .interactive
+        webView.addInteraction(UIContextMenuInteraction(delegate: self))
+        let locator = TouchLocationRecognizer()
+        locator.cancelsTouchesInView = false
+        locator.delaysTouchesBegan = false
+        locator.delaysTouchesEnded = false
+        locator.onBegan = { [weak self] point in
+            self?.touchPoint = point
+            self?.touchRect = nil
+            self?.lastTouch = nil
+            self?.touchSnapshot = nil
+            self?.touchSnapshotRect = nil
+        }
+        webView.addGestureRecognizer(locator)
+        let changes: [(AnyPublisher<Void, Never>, WKWebExtension.TabChangedProperties)] = [
+            (webView.publisher(for: \.title).map { _ in }.eraseToAnyPublisher(), .title),
+            (webView.publisher(for: \.url).map { _ in }.eraseToAnyPublisher(), .URL),
+            (webView.publisher(for: \.isLoading).map { _ in }.eraseToAnyPublisher(), .loading),
+            (webView.publisher(for: \.estimatedProgress).map { _ in }.eraseToAnyPublisher(), []),
+            (webView.publisher(for: \.canGoBack).map { _ in }.eraseToAnyPublisher(), []),
+            (webView.publisher(for: \.canGoForward).map { _ in }.eraseToAnyPublisher(), []),
+        ]
+        observations = changes.map { publisher, property in
+            publisher.receive(on: DispatchQueue.main).sink { [weak self] in self?.sync(property) }
+        }
+    }
+
+    var canReturnToOpener: Bool {
+        guard !canGoBack, let opener, let store else { return false }
+        return store.tabs.contains(opener)
+    }
+
+    var isPrivate: Bool { !webView.configuration.websiteDataStore.isPersistent }
+
+    @ObservationIgnored var pendingState: Data?
+    @ObservationIgnored private var needsRestore = false
+
+    func prepareRestore(url: URL, title: String, state: Data?) {
+        self.url = url
+        self.title = title
+        pendingState = state
+        needsRestore = true
+    }
+
+    func restoreIfNeeded() {
+        guard needsRestore else { return }
+        needsRestore = false
+        if let state = pendingState {
+            webView.interactionState = state
+            pendingState = nil
+            if webView.url == nil, let url { load(url) }
+        } else if let url {
+            load(url)
+        }
+    }
+
+    var sessionState: Data? { needsRestore ? pendingState : (webView.interactionState as? Data) }
+
+    var displayTitle: String {
+        if !title.isEmpty { return title }
+        return url?.host() ?? "New Tab"
+    }
+
+    deinit {
+        if let scoped = securityScopedURL {
+            scoped.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    func load(_ url: URL) {
+        needsRestore = false
+        pendingState = nil
+        if let prev = securityScopedURL, prev != url {
+            prev.stopAccessingSecurityScopedResource()
+            securityScopedURL = nil
+        }
+        loadError = nil
+        isReaderMode = false
+        self.url = url
+        if url.isFileURL {
+            if securityScopedURL != url, url.startAccessingSecurityScopedResource() {
+                securityScopedURL = url
+            }
+            webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        } else {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    func retryLoad() {
+        let target = loadError?.failingURL ?? url
+        loadError = nil
+        if let target {
+            load(target)
+        } else {
+            webView.reload()
+        }
+    }
+
+    func continuePastCertificateError() {
+        guard let target = loadError?.failingURL, let host = target.host() else { return }
+        store?.trustCertificateHost(host)
+        load(target)
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        let muted = isMuted
+        let js = """
+        (function(muted) {
+            document.querySelectorAll('video, audio').forEach(el => {
+                if (muted) {
+                    if (!el.muted) { el.dataset.paneMuted = '1'; el.muted = true; }
+                } else if (el.dataset.paneMuted === '1') {
+                    delete el.dataset.paneMuted;
+                    el.muted = false;
+                }
+            });
+        })(\(muted ? "true" : "false"));
+        """
+        webView.evaluateJavaScript(js) { _, _ in }
+        store?.showToast(muted ? "Tab muted" : "Tab unmuted")
+    }
+
+    func printPage() {
+        let controller = UIPrintInteractionController.shared
+        let info = UIPrintInfo(dictionary: nil)
+        info.jobName = displayTitle
+        info.outputType = .general
+        controller.printInfo = info
+        controller.printFormatter = webView.viewPrintFormatter()
+        controller.present(animated: true)
+    }
+
+    func exportPDF(saveToDownloads: Bool) {
+        let name = displayTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let filename = (name.isEmpty ? "Page" : String(name.prefix(64))) + ".pdf"
+        store?.showToast("Creating PDF…")
+        Task {
+            do {
+                let data = try await webView.pdf()
+                let dir = saveToDownloads ? (isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads) : Paths.staging
+                let target = Paths.unique(in: dir, name: filename)
+                try data.write(to: target, options: .atomic)
+                if saveToDownloads {
+                    store?.downloads.refresh()
+                    store?.showToast("Saved \(target.lastPathComponent)")
+                } else {
+                    Share.present([target])
+                }
+            } catch {
+                store?.showToast("Couldn’t create PDF")
+            }
+        }
+    }
+
+    func findOnPage(initialText: String? = nil) {
+        guard url != nil, loadError == nil, let interaction = webView.findInteraction else { return }
+        if let initialText, !initialText.isEmpty {
+            interaction.searchText = initialText
+        }
+        interaction.presentFindNavigator(showingReplace: false)
+    }
+
+    func scheduleSnapshot() {
+        snapshotTask?.cancel()
+        let id = previewID
+        snapshotTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, self.previewID == id, self.hasCommittedPage else { return }
+            self.captureSnapshot()
+        }
+    }
+
+    func captureSnapshot() {
+        snapshotTask?.cancel()
+        guard hasCommittedPage, let url, webView.url == url, webView.window != nil,
+              !webView.bounds.isEmpty else { return }
+        captureNumber += 1
+        let number = captureNumber
+        let id = previewID
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = NSNumber(value: min(webView.bounds.width, 540 / webView.traitCollection.displayScale))
+        config.afterScreenUpdates = false
+        webView.takeSnapshot(with: config) { [weak self] image, _ in
+            guard let self, let image, self.previewID == id, self.acceptedCapture < number,
+                  let store = self.store, store.tabs.contains(self) else { return }
+            self.acceptedCapture = number
+            self.snapshot = image
+            if !self.isPrivate, !ExtensionManager.isExtensionURL(url), !store.settings.clearOnExit {
+                store.savePreview(image, id: id)
+            }
+        }
+    }
+
+    func toggleReaderMode() {
+        if isReaderMode {
+            exitReaderMode()
+        } else {
+            enterReaderMode()
+        }
+    }
+
+    func enterReaderMode() {
+        guard url != nil, loadError == nil else {
+            store?.showToast("Reader isn’t available on this page")
+            return
+        }
+        let payload = store?.reader.stylePayload ?? [
+            "theme": ReaderTheme.auto.rawValue,
+            "font": ReaderFont.serif.cssFamily,
+            "scale": 1.0,
+        ]
+        webView.callAsyncJavaScript(
+            "return \(ReaderScripts.enter)",
+            arguments: ["opts": payload],
+            in: nil,
+            in: .defaultClient
+        ) { [weak self] result in
+            guard let self else { return }
+            if case .success(let value) = result, value as? Bool == true {
+                self.isReaderMode = true
+            } else {
+                self.store?.showToast("Reader isn’t available on this page")
+            }
+        }
+    }
+
+    func exitReaderMode() {
+        webView.callAsyncJavaScript(
+            ReaderScripts.exit,
+            arguments: [:],
+            in: nil,
+            in: .defaultClient
+        ) { [weak self] _ in
+            self?.isReaderMode = false
+        }
+    }
+
+    func applyReaderAppearance() {
+        guard isReaderMode, let payload = store?.reader.stylePayload else { return }
+        webView.callAsyncJavaScript(
+            ReaderScripts.update,
+            arguments: ["opts": payload],
+            in: nil,
+            in: .defaultClient
+        ) { _ in }
+    }
+
+    private func sync(_ changed: WKWebExtension.TabChangedProperties) {
+        let nextTitle = webView.title ?? ""
+        if !needsRestore, (!nextTitle.isEmpty || hasCommittedPage), title != nextTitle { title = nextTitle }
+        if let current = webView.url, url != current { url = current }
+        if isLoading != webView.isLoading { isLoading = webView.isLoading }
+        if !webView.isLoading { webView.scrollView.refreshControl?.endRefreshing() }
+        progress = webView.estimatedProgress
+        if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
+        if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
+        if changed.contains(.title), !isPrivate, let url = webView.url { store?.history.updateTitle(for: url, title: title) }
+        if !changed.isEmpty { store?.extensions.controller.didChangeTabProperties(changed, for: self) }
+    }
+}
+
+final class TouchRelay: NSObject, WKScriptMessageHandler {
+    weak var store: BrowserStore?
+
+    init(store: BrowserStore) {
+        self.store = store
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let tab = store?.tabs.first(where: { $0.webView === message.webView }) else { return }
+        tab.lastTouch = message.body as? [String: Any]
+        tab.captureTouchSnapshot()
+    }
+}
+
+extension BrowserTab: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        let scroll = webView.scrollView
+        guard inspector == nil, !scroll.isDragging, !scroll.isDecelerating, let store, let target = lastTouch,
+              let menu = store.menu(for: target, link: nil, in: self) else { return nil }
+        menuLocation = location
+        let rect = touchRect
+        menuPreviewRect = rect
+        menuSnapshot = rect != nil && rect == touchSnapshotRect ? touchSnapshot : nil
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
+        guard let animator else {
+            previewView?.removeFromSuperview()
+            previewView = nil
+            previewAnchor?.removeFromSuperview()
+            previewAnchor = nil
+            return
+        }
+        animator.addCompletion { [weak self] in
+            self?.previewView?.removeFromSuperview()
+            self?.previewView = nil
+            self?.previewAnchor?.removeFromSuperview()
+            self?.previewAnchor = nil
+        }
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        targetedPreview()
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        targetedPreview()
+    }
+
+    private func targetedPreview() -> UITargetedPreview {
+        if let image = menuSnapshot, let rect = menuPreviewRect {
+            let view = previewView ?? UIImageView()
+            view.image = image
+            view.contentMode = .scaleToFill
+            view.frame = rect
+            view.clipsToBounds = true
+            view.layer.cornerRadius = 12
+            view.layer.cornerCurve = .continuous
+            if view.superview == nil { webView.addSubview(view) }
+            previewView = view
+            return UITargetedPreview(view: view)
+        }
+        let rect = menuPreviewRect ?? CGRect(x: menuLocation.x - 22, y: menuLocation.y - 22, width: 44, height: 44)
+        let anchor = previewAnchor ?? UIView()
+        anchor.backgroundColor = .clear
+        anchor.isUserInteractionEnabled = false
+        anchor.frame = rect
+        if anchor.superview == nil { webView.addSubview(anchor) }
+        previewAnchor = anchor
+        let parameters = UIPreviewParameters()
+        parameters.backgroundColor = .clear
+        parameters.visiblePath = UIBezierPath(roundedRect: CGRect(origin: .zero, size: rect.size), cornerRadius: 12)
+        return UITargetedPreview(view: anchor, parameters: parameters)
+    }
+
+    func captureTouchSnapshot() {
+        touchSnapshotToken &+= 1
+        let token = touchSnapshotToken
+        touchSnapshot = nil
+        touchSnapshotRect = nil
+        guard let target = lastTouch, let rect = Self.previewRect(from: target, touchPoint: touchPoint, in: webView),
+              rect.width > 1, rect.height > 1 else { return }
+        touchRect = rect
+        if let frame = target["frame"] as? String, let comma = frame.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(frame[frame.index(after: comma)...])), let image = UIImage(data: data) {
+            touchSnapshot = image
+            touchSnapshotRect = rect
+            return
+        }
+        let config = WKSnapshotConfiguration()
+        config.rect = rect
+        config.snapshotWidth = NSNumber(value: Double(rect.width))
+        webView.takeSnapshot(with: config) { [weak self] image, _ in
+            guard let self, self.touchSnapshotToken == token else { return }
+            self.touchSnapshot = image
+            self.touchSnapshotRect = rect
+        }
+    }
+
+    private static func previewRect(from target: [String: Any], touchPoint: CGPoint, in webView: WKWebView) -> CGRect? {
+        guard let rect = target["rect"] as? [Double], rect.count == 4, let width = target["vw"] as? Double, width > 0,
+              let tx = target["tx"] as? Double, let ty = target["ty"] as? Double else { return nil }
+        let scale = webView.bounds.width / width
+        let dx = touchPoint.x - tx * scale
+        let dy = touchPoint.y - ty * scale
+        let full = CGRect(x: rect[0] * scale + dx, y: rect[1] * scale + dy, width: rect[2] * scale, height: rect[3] * scale)
+        let visible = full.intersection(webView.bounds)
+        return visible.isNull || visible.isEmpty ? nil : visible
+    }
+
+    @objc func pullToRefresh(_ control: UIRefreshControl) {
+        if webView.url == nil { control.endRefreshing(); return }
+        webView.reload()
+    }
+
+}
+
+extension BrowserTab: WKNavigationDelegate {
+    private static let webSchemes: Set<String> = ["http", "https", "about", "blob", "data", "file", "javascript", "webkit-extension", "safari-web-extension"]
+    private static let directSystemSchemes: Set<String> = ["mailto", "tel", "sms", "facetime", "facetime-audio", "maps", "calshow"]
+
+    private func presentableTopController() -> UIViewController? {
+        guard store?.isLocked != true,
+              let top = UIApplication.shared.topViewController,
+              top.presentedViewController == nil,
+              !top.isBeingPresented,
+              !top.isBeingDismissed else { return nil }
+        return top
+    }
+
+    private func handleExternalURL(_ url: URL, userInitiated: Bool) {
+        guard userInitiated,
+              let scheme = url.scheme?.lowercased(),
+              !Self.webSchemes.contains(scheme) else { return }
+        if Self.directSystemSchemes.contains(scheme) {
+            UIApplication.shared.open(url)
+            return
+        }
+        guard let top = presentableTopController() else { return }
+        let appLabel = scheme == "itms-apps" || scheme == "itms-appss" ? "the App Store" : "another app"
+        let alert = UIAlertController(
+            title: "Open in \(appLabel)?",
+            message: url.absoluteString.prefix(120).description,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Open", style: .default) { _ in
+            UIApplication.shared.open(url) { opened in
+                if !opened {
+                    Task { @MainActor in self.store?.showToast("No app available to open this link") }
+                }
+            }
+        })
+        top.present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        guard let url = navigationAction.request.url else { return decisionHandler(.allow, preferences) }
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        let method = navigationAction.request.httpMethod ?? "GET"
+        if isMainFrame { mainFrameMethod = method }
+        if navigationAction.shouldPerformDownload {
+            if method == "GET", ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let store {
+                let downloadDir = isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads
+                if store.downloads.start(url, in: webView, into: downloadDir, export: store.settings.videoExport) {
+                    store.showToast("Downloading…")
+                }
+                return decisionHandler(.cancel, preferences)
+            }
+            return decisionHandler(.download, preferences)
+        }
+        if let scheme = url.scheme?.lowercased(), !Self.webSchemes.contains(scheme) {
+            let userInitiated = navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted
+            handleExternalURL(url, userInitiated: userInitiated)
+            return decisionHandler(.cancel, preferences)
+        }
+        let isHistoryStep = navigationAction.navigationType == .backForward
+        if let scheme = url.scheme?.lowercased(), ["file", "data"].contains(scheme),
+           navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted {
+            let sameLocalAnchor = scheme == "file"
+                && url.fragment != nil
+                && url.standardizedFileURL.deletingLastPathComponent() == webView.url?.standardizedFileURL.deletingLastPathComponent()
+            if !sameLocalAnchor {
+                return decisionHandler(.cancel, preferences)
+            }
+        }
+        if let store, navigationAction.targetFrame?.isMainFrame ?? true {
+            store.settings.apply(to: preferences)
+            if store.isJavaScriptDisabled(for: url) {
+                preferences.allowsContentJavaScript = false
+            }
+            preferences.preferredContentMode = store.wantsDesktop(url) ? .desktop : .recommended
+            let agent = BrowserStore.isChromeWebStore(url) ? BrowserStore.desktopChromeUserAgent : nil
+            let currentAgent = webView.customUserAgent.flatMap { $0.isEmpty ? nil : $0 }
+            if currentAgent != agent {
+                webView.customUserAgent = agent
+                if !isHistoryStep {
+                    decisionHandler(.cancel, preferences)
+                    webView.load(navigationAction.request)
+                    return
+                }
+            }
+        } else if let store {
+            store.settings.apply(to: preferences)
+        }
+        decisionHandler(.allow, preferences)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let disposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        guard disposition.hasPrefix("attachment") || !navigationResponse.canShowMIMEType else { return decisionHandler(.allow) }
+        if navigationResponse.isForMainFrame, mainFrameMethod == "GET", let url = navigationResponse.response.url,
+           ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let store {
+            let downloadDir = isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads
+            if store.downloads.start(url, in: webView, into: downloadDir, export: store.settings.videoExport) {
+                store.showToast("Downloading…")
+            }
+            return decisionHandler(.cancel)
+        }
+        decisionHandler(.download)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        let dir = isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads
+        store?.downloads.track(download, into: dir, export: store?.settings.videoExport ?? .smaller)
+        store?.showToast("Downloading…")
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        let dir = isPrivate ? Paths.privateEphemeralDownloads : Paths.downloads
+        store?.downloads.track(download, into: dir, export: store?.settings.videoExport ?? .smaller)
+        store?.showToast("Downloading…")
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        snapshotTask?.cancel()
+        loadError = nil
+        lastTouch = nil
+        touchRect = nil
+        touchSnapshot = nil
+        touchSnapshotRect = nil
+        stopInspecting()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        hasCommittedPage = true
+        loadError = nil
+        snapshot = nil
+        startPageSnapshot = nil
+        lastTouch = nil
+        touchRect = nil
+        touchSnapshot = nil
+        touchSnapshotRect = nil
+        isReaderMode = false
+        pageChat = PageChat()
+        translationPage = UUID()
+        showOriginal = false
+        hasTranslation = false
+        stopInspecting()
+        applyElementRules()
+        guard let store else { return }
+        let zoom = store.pageZoom(for: webView.url)
+        if abs(webView.pageZoom - zoom) > 0.01 { webView.pageZoom = zoom }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loadError = nil
+        applyElementRules()
+        if isMuted {
+            webView.evaluateJavaScript("document.querySelectorAll('video, audio').forEach(el => { el.muted = true; });") { _, _ in }
+        }
+        if let store, store.wantsAutoReader(webView.url), !isReaderMode {
+            enterReaderMode()
+        }
+        scheduleSnapshot()
+        store?.scheduleSessionSave()
+        guard let store, store.settings.saveHistory, !isPrivate, let url = webView.url else { return }
+        store.history.record(url, title: webView.title ?? "")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        sync(.loading)
+        recordLoadError(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        sync(.loading)
+        if !hasCommittedPage {
+            recordLoadError(error)
+        }
+    }
+
+    private func recordLoadError(_ error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+        if nsError.domain == "WebKitErrorDomain" && (nsError.code == 102 || nsError.code == 204) { return }
+        let failingURL = (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? url
+        let certCodes: Set<Int> = [
+            NSURLErrorServerCertificateHasBadDate,
+            NSURLErrorServerCertificateUntrusted,
+            NSURLErrorServerCertificateHasUnknownRoot,
+            NSURLErrorServerCertificateNotYetValid,
+            NSURLErrorSecureConnectionFailed,
+        ]
+        let isCert = nsError.domain == NSURLErrorDomain && certCodes.contains(nsError.code)
+        let isOffline = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorNotConnectedToInternet
+        let title: String
+        let message: String
+        if isOffline {
+            title = "You’re Offline"
+            message = "Pane can’t open the page because your iPhone isn’t connected to the internet."
+        } else if isCert {
+            title = "This Connection Is Not Private"
+            message = "The security certificate for \(failingURL?.host() ?? "this website") isn’t trusted."
+        } else if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCannotFindHost {
+            title = "Server Not Found"
+            message = "Pane can’t find the server for \(failingURL?.host() ?? "this address")."
+        } else if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
+            title = "Page Timed Out"
+            message = "\(failingURL?.host() ?? "The server") took too long to respond."
+        } else {
+            title = "Pane Can’t Open the Page"
+            message = nsError.localizedDescription
+        }
+        loadError = PageLoadError(
+            title: title,
+            message: message,
+            failingURL: failingURL,
+            isCertificateError: isCert,
+            isOffline: isOffline
+        )
+    }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = space.serverTrust,
+           store?.trustedCertHosts.contains(space.host.lowercased()) == true {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        if space.authenticationMethod == NSURLAuthenticationMethodHTTPBasic ||
+            space.authenticationMethod == NSURLAuthenticationMethodHTTPDigest {
+            if challenge.previousFailureCount >= 3 {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            guard let top = presentableTopController() else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            let realm = space.realm.map { " (\($0))" } ?? ""
+            let alert = UIAlertController(
+                title: "Sign in to \(space.host)",
+                message: "Enter your username and password\(realm).",
+                preferredStyle: .alert
+            )
+            alert.addTextField { $0.placeholder = "Username"; $0.autocapitalizationType = .none; $0.autocorrectionType = .no }
+            alert.addTextField { $0.placeholder = "Password"; $0.isSecureTextEntry = true }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            })
+            alert.addAction(UIAlertAction(title: "Sign In", style: .default) { [weak alert] _ in
+                let user = alert?.textFields?.first?.text ?? ""
+                let pass = alert?.textFields?.last?.text ?? ""
+                completionHandler(.useCredential, URLCredential(user: user, password: pass, persistence: .forSession))
+            })
+            top.present(alert, animated: true)
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        hasCommittedPage = false
+        if store?.activeTab === self {
+            if webView.url != nil { webView.reload() } else { retryLoad() }
+        } else {
+            pendingState = nil
+            needsRestore = true
+        }
+    }
+}
+
+extension BrowserTab: WKUIDelegate {
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let store else { return nil }
+        let url = navigationAction.request.url
+        let userTapped = navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .formSubmitted
+        if let url, let scheme = url.scheme?.lowercased(), !Self.webSchemes.contains(scheme) {
+            if !store.settings.blockPopups || userTapped || store.isPopupsAllowed(for: webView.url) {
+                handleExternalURL(url, userInitiated: userTapped)
+            }
+            return nil
+        }
+        let auth = AuthPopup.matches(url)
+        if store.settings.newTabLinksInSameTab, !auth, navigationAction.navigationType == .linkActivated, url?.scheme?.hasPrefix("http") == true {
+            webView.load(navigationAction.request)
+            return nil
+        }
+        if store.settings.blockPopups, !store.isPopupsAllowed(for: webView.url), !auth, !userTapped {
+            return nil
+        }
+        let child = store.newTab(activate: store.activeTab === self, configuration: configuration, opener: self)
+        return child.webView
+    }
+
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        guard store?.activeTab === self, let top = presentableTopController() else {
+            decisionHandler(.deny)
+            return
+        }
+        let target: String
+        switch type {
+        case .camera: target = "your camera"
+        case .microphone: target = "your microphone"
+        case .cameraAndMicrophone: target = "your camera and microphone"
+        @unknown default: target = "your camera or microphone"
+        }
+        let host = origin.host.isEmpty ? "This website" : origin.host
+        let alert = UIAlertController(
+            title: "Allow \(host) to access \(target)?",
+            message: nil,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Don’t Allow", style: .cancel) { _ in decisionHandler(.deny) })
+        alert.addAction(UIAlertAction(title: "Allow", style: .default) { _ in decisionHandler(.grant) })
+        top.present(alert, animated: true)
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if let opener, store?.tabs.contains(opener) == true {
+            store?.select(opener)
+        }
+        store?.close(self)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        guard store?.activeTab === self, let top = presentableTopController() else { return completionHandler() }
+        let alert = UIAlertController(title: frame.request.url?.host(), message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        top.present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        guard store?.activeTab === self, let top = presentableTopController() else { return completionHandler(false) }
+        let alert = UIAlertController(title: frame.request.url?.host(), message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        top.present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        guard store?.activeTab === self, let top = presentableTopController() else { return completionHandler(nil) }
+        let alert = UIAlertController(title: frame.request.url?.host(), message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in completionHandler(alert?.textFields?.first?.text) })
+        top.present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo, completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func webView(_ webView: WKWebView, contextMenuForElement elementInfo: WKContextMenuElementInfo, willCommitWithAnimator animator: UIContextMenuInteractionCommitAnimating) {
+        animator.preferredCommitStyle = .dismiss
+    }
+}
+
+extension BrowserTab: WKWebExtensionTab {
+    func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? { store }
+    func indexInWindow(for context: WKWebExtensionContext) -> Int { store?.visibleTabs.firstIndex(of: self) ?? NSNotFound }
+    func webView(for context: WKWebExtensionContext) -> WKWebView? { webView }
+    func title(for context: WKWebExtensionContext) -> String? { webView.title }
+    func url(for context: WKWebExtensionContext) -> URL? { webView.url }
+    func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { !webView.isLoading }
+    func isSelected(for context: WKWebExtensionContext) -> Bool { store?.activeTab === self }
+    func size(for context: WKWebExtensionContext) -> CGSize { webView.bounds.size }
+
+    func loadURL(_ url: URL, for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        load(url)
+        completionHandler(nil)
+    }
+
+    func reload(fromOrigin: Bool, for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        if fromOrigin { webView.reloadFromOrigin() } else { webView.reload() }
+        completionHandler(nil)
+    }
+
+    func goBack(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        webView.goBack()
+        completionHandler(nil)
+    }
+
+    func goForward(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        webView.goForward()
+        completionHandler(nil)
+    }
+
+    func activate(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        store?.select(self)
+        completionHandler(nil)
+    }
+
+    func close(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        store?.close(self)
+        completionHandler(nil)
+    }
+}

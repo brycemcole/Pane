@@ -1,0 +1,55 @@
+import SwiftUI
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        BackgroundDownloader.shared.eventsCompletion = completionHandler
+        _ = BackgroundDownloader.shared.session
+    }
+}
+
+@main
+struct PaneApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var profiles = ProfileManager()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                if profiles.locked {
+                    ProfileLockView()
+                } else {
+                    BrowserView()
+                        .id(profiles.current.id)
+                        .environment(profiles.browser)
+                        .defaultAppStorage(PaneDefaults.store)
+                }
+            }
+            .environment(profiles)
+            .task(id: scenePhase == .active) {
+                if scenePhase == .active { await profiles.cloud.whileActive(profiles) }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                profiles.browser.scenePhaseChanged(phase)
+                if phase == .background { profiles.lock() }
+            }
+            .onOpenURL { url in
+                profiles.handleIncoming(url)
+            }
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                if let url = activity.webpageURL {
+                    profiles.handleIncoming(url)
+                }
+            }
+            .onChange(of: profiles.locked) { _, isLocked in
+                if !isLocked {
+                    profiles.browser.scenePhaseChanged(.active)
+                    profiles.drainPendingURL()
+                }
+            }
+            .onChange(of: profiles.browser.isLocked) { _, isLocked in
+                if !isLocked { profiles.drainPendingURL() }
+            }
+        }
+    }
+}

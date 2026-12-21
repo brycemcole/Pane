@@ -1,0 +1,177 @@
+import Foundation
+import Observation
+
+struct HistoryEntry: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var url: URL
+    var title: String
+    var date: Date
+}
+
+private struct HistoryData: Codable {
+    static let currentVersion = 1
+    let version: Int
+    let items: [HistoryEntry]
+}
+
+@Observable
+final class HistoryStore {
+    private(set) var entries: [HistoryEntry] = []
+    @ObservationIgnored private let file = Paths.support.appending(path: "history.json")
+    @ObservationIgnored var isProtected: (URL) -> Bool = { _ in false }
+    @ObservationIgnored var isHidden: (URL) -> Bool = { _ in false }
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+
+    init() {
+        if let data = try? Data(contentsOf: file) {
+            if let versioned = try? JSONDecoder().decode(HistoryData.self, from: data) {
+                entries = versioned.items
+            } else if let legacy = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
+                entries = legacy
+            }
+        }
+    }
+
+    var visibleEntries: [HistoryEntry] { entries.filter { !isHidden($0.url) } }
+
+    func reset() {
+        saveTask?.cancel()
+        entries = []
+    }
+
+    func record(_ url: URL, title: String) {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), !isProtected(url) else { return }
+        if let first = entries.first, first.url == url, Date.now.timeIntervalSince(first.date) < 1800 {
+            if !title.isEmpty { entries[0].title = title }
+            entries[0].date = .now
+        } else {
+            entries.insert(HistoryEntry(url: url, title: title, date: .now), at: 0)
+            if entries.count > 5000 { entries.removeLast(entries.count - 5000) }
+        }
+        scheduleSave()
+    }
+
+    func updateTitle(for url: URL, title: String) {
+        guard !title.isEmpty, let index = entries.prefix(5).firstIndex(where: { $0.url == url }), entries[index].title != title else { return }
+        entries[index].title = title
+        scheduleSave()
+    }
+
+    func remove(_ entry: HistoryEntry) {
+        entries.removeAll { $0.id == entry.id }
+        scheduleSave()
+    }
+
+    func clear(since date: Date) {
+        entries.removeAll { $0.date >= date }
+        scheduleSave()
+    }
+
+    func recent(limit: Int) -> [HistoryEntry] {
+        var seen = Set<URL>()
+        var result: [HistoryEntry] = []
+        result.reserveCapacity(limit)
+        for entry in entries where !isHidden(entry.url) && seen.insert(entry.url).inserted {
+            result.append(entry)
+            if result.count == limit { break }
+        }
+        return result
+    }
+
+    func frequentlyVisited(limit: Int, excludingHosts: Set<String> = []) -> [HistoryEntry] {
+        var counts: [String: Int] = [:]
+        var representative: [String: HistoryEntry] = [:]
+        for entry in entries where !isHidden(entry.url) {
+            guard let rawHost = entry.url.host()?.lowercased(), !rawHost.isEmpty else { continue }
+            let normalized = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+            if excludingHosts.contains(normalized) { continue }
+            counts[normalized, default: 0] += 1
+            if representative[normalized] == nil {
+                var rootURL = URLComponents()
+                rootURL.scheme = entry.url.scheme ?? "https"
+                rootURL.host = rawHost
+                let cleanTitle = entry.title.isEmpty ? normalized : entry.title
+                representative[normalized] = HistoryEntry(
+                    id: entry.id,
+                    url: rootURL.url ?? entry.url,
+                    title: cleanTitle,
+                    date: entry.date
+                )
+            }
+        }
+        return counts
+            .filter { $0.value >= 2 }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                let d1 = representative[lhs.key]?.date ?? .distantPast
+                let d2 = representative[rhs.key]?.date ?? .distantPast
+                return d1 > d2
+            }
+            .prefix(limit)
+            .compactMap { representative[$0.key] }
+    }
+
+    func latestVisit(forHost host: String) -> Date? {
+        for entry in entries where !isHidden(entry.url) {
+            let entryHost = (entry.url.host() ?? "").replacingOccurrences(of: "www.", with: "")
+            if entryHost == host { return entry.date }
+        }
+        return nil
+    }
+
+    func search(_ query: String, limit: Int) -> [HistoryEntry] {
+        let q = query.lowercased()
+        var visits: [URL: Int] = [:]
+        var latest: [URL: HistoryEntry] = [:]
+        for entry in entries where !isHidden(entry.url) && (entry.title.lowercased().contains(q) || entry.url.absoluteString.lowercased().contains(q)) {
+            visits[entry.url, default: 0] += 1
+            if latest[entry.url] == nil { latest[entry.url] = entry }
+        }
+        return latest.values
+            .sorted { lhs, rhs in
+                let a = Self.hostStarts(lhs.url, with: q), b = Self.hostStarts(rhs.url, with: q)
+                if a != b { return a }
+                let va = visits[lhs.url] ?? 0, vb = visits[rhs.url] ?? 0
+                return va != vb ? va > vb : lhs.date > rhs.date
+            }
+            .prefix(limit)
+            .map { $0 }
+    }
+
+    func completion(for typed: String, extra: [URL]) -> String? {
+        let prefix = typed.lowercased()
+        guard !prefix.isEmpty, !prefix.contains(" "), !prefix.contains("/") else { return nil }
+        var counts: [String: Int] = [:]
+        func countHost(of url: URL) {
+            guard let host = url.host()?.lowercased() else { return }
+            let labels = host.split(separator: ".")
+            for start in 0..<max(1, labels.count - 1) {
+                let candidate = labels[start...].joined(separator: ".")
+                if start > 0 && candidate.split(separator: ".").count < 2 { continue }
+                counts[candidate, default: 0] += start == 0 ? 2 : 1
+            }
+        }
+        for entry in entries where !isHidden(entry.url) { countHost(of: entry.url) }
+        for url in extra { countHost(of: url) }
+        guard let best = counts
+            .filter({ $0.key.hasPrefix(prefix) && $0.key != prefix && !$0.key.hasPrefix("www.") })
+            .max(by: { $0.value == $1.value ? $0.key.count > $1.key.count : $0.value < $1.value })?.key else { return nil }
+        return String(best.dropFirst(prefix.count))
+    }
+
+    private static func hostStarts(_ url: URL, with q: String) -> Bool {
+        guard let host = url.host()?.lowercased() else { return false }
+        return host.hasPrefix(q) || host.hasPrefix("www." + q)
+    }
+
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            let versioned = HistoryData(version: HistoryData.currentVersion, items: entries)
+            guard let data = try? JSONEncoder().encode(versioned) else { return }
+            safeWrite(data, to: file)
+        }
+    }
+}

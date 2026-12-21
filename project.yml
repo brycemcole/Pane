@@ -1,0 +1,84 @@
+name: Pane
+options:
+  bundleIdPrefix: com.bryce
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: A792L5W262
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  Pane:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: Reveal
+        CODE_SIGN_ENTITLEMENTS: Sources/Pane.entitlements
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: Pane
+        CADisableMinimumFrameDurationOnPhone: true
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportsDocumentBrowser: false
+        NSFaceIDUsageDescription: Pane uses Face ID to lock your browsing when you turn on Require Face ID.
+        NSPhotoLibraryAddUsageDescription: Pane saves the photos and videos you choose to your library.
+        NSCameraUsageDescription: Pane lets websites you allow use your camera.
+        NSMicrophoneUsageDescription: Pane lets websites you allow use your microphone.
+        NSLocationWhenInUseUsageDescription: Pane lets websites you allow use your location.
+        UIApplicationSupportsIndirectInputEvents: true
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.bryce.pane.web
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes: [http, https]
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: HTML Document
+            LSItemContentTypes: [public.html, public.xhtml]
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+  PaneTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Pane
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Pane.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Pane
+        BUNDLE_LOADER: $(TEST_HOST)
+  PaneUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Pane
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Pane
+schemes:
+  Pane:
+    build:
+      targets:
+        Pane: all
+        PaneTests: [test]
+        PaneUITests: [test]
+    test:
+      targets: [PaneTests, PaneUITests]
