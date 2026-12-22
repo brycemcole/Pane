@@ -1151,8 +1151,8 @@ struct BrowserView: View {
             searchImage = image
             remoteSuggestions = []
             fieldFocused = true
-        } content: { takePhoto in
-            searchField(takePhoto: takePhoto)
+        } content: {
+            searchField
         }
     }
 
@@ -1162,7 +1162,7 @@ struct BrowserView: View {
         store.newTab().load(request)
     }
 
-    private func searchField(takePhoto: @escaping () -> Void) -> some View {
+    private var searchField: some View {
         HStack(spacing: 8) {
             if let searchImage {
                 Button { self.searchImage = nil } label: {
@@ -1214,19 +1214,17 @@ struct BrowserView: View {
                     }
                 }
                 .clipped()
-            if searchImage != nil || query.isEmpty {
-                Button {
-                    if let searchImage { submitImageSearch(searchImage) } else { takePhoto() }
-                } label: {
-                    Image(systemName: searchImage == nil ? "camera" : "arrow.up.circle.fill")
-                        .font(searchImage == nil ? .body : .title)
-                        .foregroundStyle(searchImage == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+            if let searchImage {
+                Button { submitImageSearch(searchImage) } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title)
+                        .foregroundStyle(.tint)
                         .frame(width: 44, height: 44).contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, -12)
-                .accessibilityLabel(searchImage == nil ? "Take Photo for Image Search" : "Search with Google Lens")
-            } else {
+                .accessibilityLabel("Search with Google Lens")
+            } else if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -2662,7 +2660,7 @@ private struct DownloadDot: View {
 
 private struct ImageSearchControls<Content: View>: View {
     let attach: (SearchImage) -> Void
-    let content: (@escaping () -> Void) -> Content
+    let content: () -> Content
     @State private var camera = false
     @State private var photos = false
     @State private var files = false
@@ -2687,7 +2685,7 @@ private struct ImageSearchControls<Content: View>: View {
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .circle)
             .accessibilityLabel("Add Image")
-            content(takePhoto)
+            content()
         }
         .disabled(busy)
         .onDisappear { preparation?.cancel() }
