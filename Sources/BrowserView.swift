@@ -1178,7 +1178,7 @@ struct BrowserView: View {
             AddressTextField(
                 text: $query,
                 placeholder: searchImage != nil ? "Add text" : (store.privateMode ? "Private Search" : "Search or enter website"),
-                hasImage: searchImage != nil, selectAll: query == initialQuery, pasteImage: paste
+                selectAll: query == initialQuery, pasteImage: paste
             ) {
                 if let searchImage {
                     submitImageSearch(searchImage)
@@ -1202,17 +1202,7 @@ struct BrowserView: View {
                     }
                 }
                 .clipped()
-            if let searchImage {
-                Button { submitImageSearch(searchImage) } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title)
-                        .foregroundStyle(.tint)
-                        .frame(width: 44, height: 44).contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, -12)
-                .accessibilityLabel("Search with Google Lens")
-            } else if !query.isEmpty {
+            if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -2651,7 +2641,6 @@ private struct DownloadDot: View {
 private struct AddressTextField: UIViewRepresentable {
     @Binding var text: String
     let placeholder: String
-    let hasImage: Bool
     let selectAll: Bool
     let pasteImage: (NSItemProvider) -> Void
     let submit: () -> Void
@@ -2664,6 +2653,7 @@ private struct AddressTextField: UIViewRepresentable {
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.keyboardType = .webSearch
+        field.returnKeyType = .go
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.addTarget(field, action: #selector(Field.changed), for: .editingChanged)
@@ -2675,11 +2665,6 @@ private struct AddressTextField: UIViewRepresentable {
         field.input = self
         if field.text != text && field.markedTextRange == nil { field.text = text }
         field.placeholder = placeholder
-        let key: UIReturnKeyType = hasImage ? .search : .go
-        if field.returnKeyType != key {
-            field.returnKeyType = key
-            if field.isFirstResponder { field.reloadInputViews() }
-        }
         field.focusIfNeeded()
     }
 
