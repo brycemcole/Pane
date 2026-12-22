@@ -1,0 +1,82 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.43922,0.82353,0.76471,1.00000",
+          "srgb:0.14118,0.54510,0.61176,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.3,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.7,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.06275,0.24706,0.27843,1.00000",
+          "srgb:0.02353,0.12157,0.17255,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.3,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.7,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "Layer1.svg",
+          "name": "Wave front"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.55
+      },
+      "specular": true
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "Layer2.svg",
+          "name": "Wave back"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.55
+      },
+      "specular": true
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

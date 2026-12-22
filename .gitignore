@@ -1,0 +1,8 @@
+*.xcodeproj
+*.xcworkspace/xcuserdata/
+xcuserdata/
+DerivedData/
+build/
+.DS_Store
+/screenshots/
+/AGENTS.md
