@@ -1,5 +1,6 @@
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 enum SaveDestination { case photos, downloads }
@@ -27,13 +28,15 @@ final class BrowserStore: NSObject {
     private(set) var pageZoomByHost: [String: Double]
     private(set) var trustedCertHosts: Set<String> = []
     var toast: String?
-    private(set) var recentlyClosed: [URL] = []
+    private(set) var toastUndo: (() -> Void)?
+    private(set) var recentlyClosed: [ClosedTab] = []
     var isLocked = false
     @ObservationIgnored var isUnlocking = false
     @ObservationIgnored var unlockAttemptedInSession = false
     @ObservationIgnored private var contentRulesGeneration = 0
     var requestedSheet: BrowserSheet?
     var dismissSwitcherTrigger = 0
+    var wantsAddressFocus = false
     let settings = BrowserSettings()
     let reader = ReaderPreferences()
     let elementRules = ElementRules()
@@ -156,6 +159,7 @@ final class BrowserStore: NSObject {
             config = context.webViewConfiguration
         }
         let tab = BrowserTab(store: self, configuration: config ?? self.configuration(private: privateMode))
+        _ = tab.webView
         tab.opener = opener
         if !tab.isPrivate {
             tab.groupID = groupID ?? opener?.groupID ?? activeGroupID
@@ -185,6 +189,8 @@ final class BrowserStore: NSObject {
         }
         if restoreImmediately { tab.restoreIfNeeded() }
         guard previous !== tab else { return }
+        // Time spent on a tab counts as use, so leaving it must not look like days of neglect.
+        previous?.lastAccessed = .now
         tab.lastAccessed = .now
         previous?.stopInspecting()
         previous?.webView.findInteraction?.dismissFindNavigator()
@@ -204,6 +210,10 @@ final class BrowserStore: NSObject {
         return tabs.filter { !$0.isPrivate && $0.groupID == activeGroupID }
     }
 
+    private var mostRecentVisibleTab: BrowserTab? {
+        visibleTabs.max { $0.lastAccessed < $1.lastAccessed }
+    }
+
     var pinnedVisibleTabs: [BrowserTab] { visibleTabs.filter(\.isPinned) }
     var unpinnedVisibleTabs: [BrowserTab] { visibleTabs.filter { !$0.isPinned } }
 
@@ -217,19 +227,23 @@ final class BrowserStore: NSObject {
         return list[index + offset]
     }
 
-    func close(_ tab: BrowserTab) {
-        guard let index = tabs.firstIndex(of: tab) else { return }
+    @discardableResult
+    func close(_ tab: BrowserTab) -> ClosedTab? {
+        guard let index = tabs.firstIndex(of: tab) else { return nil }
         let siblingIndex = visibleTabs.firstIndex(of: tab) ?? 0
         let wasPrivate = tab.isPrivate
-        tabs.remove(at: index)
-        scheduleSessionSave()
+        var closed: ClosedTab?
         if let url = tab.url, !tab.isPrivate, url.scheme?.hasPrefix("http") == true {
-            recentlyClosed.append(url)
+            let entry = ClosedTab(tab: savedTab(for: tab, url: url), index: index)
+            closed = entry
+            recentlyClosed.append(entry)
             if recentlyClosed.count > 20 { recentlyClosed.removeFirst() }
         }
+        tabs.remove(at: index)
+        scheduleSessionSave()
         extensions.controller.didCloseTab(tab, windowIsClosing: false)
         tab.stopInspecting()
-        tab.webView.stopLoading()
+        tab.loadedWebView?.stopLoading()
         if activeTab === tab {
             activeTab = nil
             let remaining = visibleTabs
@@ -237,6 +251,40 @@ final class BrowserStore: NSObject {
         }
         if wasPrivate && !privateMode && !tabs.contains(where: { $0.isPrivate }) {
             cleanupPrivateDownloads()
+        }
+        return closed
+    }
+
+    /// Closes tabs together so the browser doesn't load each remaining page along the way.
+    private func closeTogether(_ targets: [BrowserTab], thenUndo restoreContext: @escaping () -> Void = {}) {
+        let previous = activeTab
+        let existing = Set(tabs.map(\.id))
+        var selectedID: UUID?
+        if let previous, targets.contains(previous) { activeTab = nil }
+        var closed: [(entry: ClosedTab, snapshot: UIImage?)] = []
+        for tab in targets {
+            guard let entry = close(tab) else { continue }
+            if tab === previous { selectedID = entry.id }
+            closed.append((entry, tab.snapshot))
+        }
+        if activeTab == nil {
+            if let next = mostRecentVisibleTab { select(next) } else { newTab() }
+        }
+        guard !closed.isEmpty else { return }
+        let placeholder = activeTab.flatMap { existing.contains($0.id) ? nil : $0 }
+        let count = closed.count
+        showToast("Closed \(count) tab\(count == 1 ? "" : "s")") { [weak self, weak placeholder] in
+            guard let self else { return }
+            if privateMode { setPrivateMode(false) }
+            restoreContext()
+            var selected: BrowserTab?
+            // Reverse order puts every tab back at the index it was removed from.
+            for item in closed.reversed() {
+                let tab = restore(item.entry, snapshot: item.snapshot)
+                if item.entry.id == selectedID { selected = tab }
+            }
+            if let selected { select(selected) }
+            if let placeholder, placeholder.url == nil, placeholder !== activeTab { close(placeholder) }
         }
     }
 
@@ -248,14 +296,34 @@ final class BrowserStore: NSObject {
     var currentContentRulesGeneration: Int { contentRulesGeneration }
 
     func reopenClosedTab() {
-        reopenClosedTab(at: recentlyClosed.count - 1)
+        guard let last = recentlyClosed.last else { return }
+        reopenClosedTab(last)
     }
 
-    func reopenClosedTab(at index: Int) {
-        guard recentlyClosed.indices.contains(index) else { return }
-        let url = recentlyClosed.remove(at: index)
+    func reopenClosedTab(_ closed: ClosedTab) {
+        guard recentlyClosed.contains(where: { $0.id == closed.id }) else { return }
         if privateMode { setPrivateMode(false) }
-        newTab(url: url)
+        select(restore(closed))
+    }
+
+    private func restore(_ closed: ClosedTab, snapshot: UIImage? = nil) -> BrowserTab {
+        recentlyClosed.removeAll { $0.id == closed.id }
+        let tab = BrowserTab(store: self, configuration: configuration(private: false))
+        tab.prepareRestore(url: closed.tab.url, title: closed.tab.title, state: closed.tab.state)
+        tab.isPinned = closed.tab.isPinned ?? false
+        if let id = closed.tab.groupID, tabGroups.contains(where: { $0.id == id }) { tab.groupID = id }
+        if let snapshot {
+            tab.snapshot = snapshot
+            savePreview(snapshot, id: tab.previewID)
+        }
+        tabs.insert(tab, at: min(closed.index, tabs.count))
+        extensions.controller.didOpenTab(tab)
+        scheduleSessionSave()
+        return tab
+    }
+
+    func setRestoredClosedTabs(_ closed: [ClosedTab]) {
+        recentlyClosed = closed
     }
 
     func goBack(in tab: BrowserTab) {
@@ -268,20 +336,17 @@ final class BrowserStore: NSObject {
     }
 
     func applySwipeSetting() {
-        for tab in tabs { tab.webView.allowsBackForwardNavigationGestures = settings.swipeNavigation }
+        for tab in tabs { tab.loadedWebView?.allowsBackForwardNavigationGestures = settings.swipeNavigation }
     }
 
     func closeAll() {
         let targets = unpinnedVisibleTabs
-        let toClose = targets.isEmpty ? visibleTabs : targets
-        for tab in toClose { close(tab) }
+        closeTogether(targets.isEmpty ? visibleTabs : targets)
     }
 
     func closeOtherTabs(keeping tab: BrowserTab) {
-        for other in visibleTabs where other !== tab && !other.isPinned {
-            close(other)
-        }
         select(tab)
+        closeTogether(visibleTabs.filter { $0 !== tab && !$0.isPinned })
     }
 
     func duplicate(_ tab: BrowserTab) {
@@ -322,13 +387,18 @@ final class BrowserStore: NSObject {
     }
 
     func deleteTabGroup(_ group: TabGroup) {
+        guard let position = tabGroups.firstIndex(where: { $0.id == group.id }) else { return }
         let groupTabs = tabs(inGroup: group.id)
-        tabGroups.removeAll { $0.id == group.id }
+        let removed = tabGroups.remove(at: position)
         saveTabGroups()
         if activeGroupID == group.id { activeGroupID = nil }
-        for tab in groupTabs { close(tab) }
+        closeTogether(groupTabs) { [weak self] in
+            guard let self, !tabGroups.contains(where: { $0.id == removed.id }) else { return }
+            tabGroups.insert(removed, at: min(position, tabGroups.count))
+            saveTabGroups()
+        }
         if activeTab == nil || !visibleTabs.contains(where: { $0 === activeTab }) {
-            if let existing = visibleTabs.last { select(existing) } else { newTab() }
+            if let existing = mostRecentVisibleTab { select(existing) } else { newTab() }
         }
         scheduleSessionSave()
     }
@@ -337,7 +407,7 @@ final class BrowserStore: NSObject {
         if privateMode { setPrivateMode(false) }
         guard activeGroupID != id else { return }
         activeGroupID = id
-        if let existing = visibleTabs.last { select(existing) } else { newTab(groupID: id) }
+        if let existing = mostRecentVisibleTab { select(existing) } else { newTab(groupID: id) }
         scheduleSessionSave()
     }
 
@@ -346,8 +416,7 @@ final class BrowserStore: NSObject {
         let wasActive = activeTab === tab
         tab.groupID = groupID
         if wasActive, !privateMode, activeGroupID != groupID {
-            let remaining = visibleTabs
-            if let next = remaining.last { select(next) } else { newTab(groupID: activeGroupID) }
+            if let next = mostRecentVisibleTab { select(next) } else { newTab(groupID: activeGroupID) }
         }
         scheduleSessionSave()
         let label = tabGroups.first(where: { $0.id == groupID })?.name ?? "Tabs"
@@ -381,7 +450,7 @@ final class BrowserStore: NSObject {
         guard enabled != privateMode else { return }
         privateMode = enabled
         if enabled {
-            if let existing = visibleTabs.last { select(existing) } else { newTab() }
+            if let existing = mostRecentVisibleTab { select(existing) } else { newTab() }
         } else {
             if activeTab?.isPrivate == true { activeTab = nil }
             for tab in tabs where tab.isPrivate { close(tab) }
@@ -391,7 +460,7 @@ final class BrowserStore: NSObject {
             suggestionCache.clearPrivate()
             cleanupPrivateDownloads()
             scheduleSessionSave()
-            if let normal = visibleTabs.last { select(normal) } else { newTab() }
+            if let normal = mostRecentVisibleTab { select(normal) } else { newTab() }
         }
     }
 
@@ -421,8 +490,55 @@ final class BrowserStore: NSObject {
         dismissSwitcherTrigger &+= 1
         if url.isFileURL, ["crx", "zip"].contains(url.pathExtension.lowercased()) {
             Task { await extensions.installPackage(at: url) }
+        } else if url.scheme?.lowercased() == "pane" {
+            if url.host() == "open" {
+                let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "url" }?.value
+                if let target = value.flatMap(URL.init(string:)), ["http", "https"].contains(target.scheme?.lowercased() ?? "") {
+                    newTab(url: target)
+                }
+            } else if url.host() == "new-tab" {
+                if activeTab?.url != nil { newTab() }
+                wantsAddressFocus = true
+            }
         } else {
             newTab(url: url)
+        }
+    }
+
+    func openShared(_ link: SharedLink) {
+        switch link.action {
+        case .tab:
+            handleIncoming(link.url)
+        case .favorite:
+            guard !bookmarks.isFavorite(link.url) else { return showToast("Already in Favorites") }
+            bookmarks.toggleFavorite(title: link.title, url: link.url)
+            showToast("Added to Favorites")
+        case .bookmark:
+            guard !bookmarks.isBookmarked(link.url) else { return showToast("Already in Bookmarks") }
+            bookmarks.toggleBookmark(title: link.title, url: link.url)
+            showToast("Added to Bookmarks")
+        case .readingList:
+            readingList.add(url: link.url, title: link.title)
+            showToast("Added to Reading List")
+        case .download:
+            let type = UTType(filenameExtension: link.url.pathExtension)
+            let isFile = [UTType.audiovisualContent, .image, .archive, .pdf, .m3uPlaylist].contains { type?.conforms(to: $0) == true }
+            if isFile, let tab = activeTab {
+                dismissSwitcherTrigger &+= 1
+                saveMedia(link.url, to: .downloads, from: tab)
+            } else {
+                // A page isn't a file, so load it and offer the media found on it.
+                dismissSwitcherTrigger &+= 1
+                let tab = newTab(url: link.url)
+                Task {
+                    let deadline = ContinuousClock.now + .seconds(20)
+                    while !tab.hasCommittedPage || tab.isLoading, tab.loadError == nil, ContinuousClock.now < deadline {
+                        try? await Task.sleep(for: .milliseconds(250))
+                    }
+                    guard activeTab === tab, tab.hasCommittedPage, tab.loadError == nil, !isLocked else { return }
+                    requestedSheet = .media
+                }
+            }
         }
     }
 
@@ -436,22 +552,27 @@ final class BrowserStore: NSObject {
             }
             return url
         }
-        if !text.contains(" ") {
-            let hostCandidate = text.split(separator: "/", maxSplits: 1).first.map(String.init) ?? text
-            let lower = hostCandidate.lowercased()
-            if lower == "localhost" || lower.hasPrefix("localhost:"),
-               let url = URL(string: "http://\(text)"), url.host()?.lowercased() == "localhost" {
-                return url
-            }
-            if !text.hasPrefix("."), !text.hasSuffix("."), text.contains("."),
-               let url = URL(string: "https://\(text)"), let host = url.host(), !host.isEmpty {
-                let parts = host.split(separator: ".")
-                let isIPv4 = parts.count == 4 && parts.allSatisfy { Int($0).map { (0...255).contains($0) } ?? false }
-                let hasValidTLD = (parts.last?.count ?? 0) >= 2 && (parts.last?.allSatisfy(\.isLetter) ?? false)
-                if isIPv4 || hasValidTLD { return url }
-            }
+        return Self.typedAddress(text) ?? settings.searchEngine.searchURL(text)
+    }
+
+    /// Reads text without a scheme as an address, or returns nil when it should be searched instead.
+    static func typedAddress(_ text: String) -> URL? {
+        guard !text.contains(" "), let url = URL(string: "http://\(text)"),
+              let host = url.host()?.lowercased(), !host.isEmpty else { return nil }
+        // Devices at home rarely have certificates, so names that can't be public open over HTTP.
+        if host == "localhost" { return url }
+        guard host.contains(".") else {
+            let isDeviceName = host.first?.isLetter == true && (url.port ?? 0) >= 1000
+            return isDeviceName ? url : nil
         }
-        return settings.searchEngine.searchURL(text)
+        guard !text.hasPrefix("."), !text.hasSuffix(".") else { return nil }
+        let parts = host.split(separator: ".")
+        let isIPv4 = parts.count == 4 && parts.allSatisfy { Int($0).map { (0...255).contains($0) } ?? false }
+        let hasValidTLD = (parts.last?.count ?? 0) >= 2 && (parts.last?.allSatisfy(\.isLetter) ?? false)
+        guard isIPv4 || hasValidTLD else { return nil }
+        let isLocal = !SiteInfoStore.isSafePublicHTTPURL(url)
+            || [".lan", ".internal", ".home.arpa"].contains { host.hasSuffix($0) }
+        return isLocal ? url : URL(string: "https://\(text)")
     }
 
     static func isChromeWebStore(_ url: URL?) -> Bool {
@@ -634,8 +755,11 @@ final class BrowserStore: NSObject {
             translationCache.removeAll()
             suggestionCache.clearAll()
         } else {
+            recentlyClosed.removeAll { $0.closedAt >= date }
             suggestionCache.clear(since: date)
         }
+        toastUndo = nil
+        saveSession()
         if includeWebsiteData {
             trustedCertHosts.removeAll()
             cleanupPrivateDownloads()
@@ -670,16 +794,18 @@ final class BrowserStore: NSObject {
         let currentTabs = tabs
         for tab in currentTabs {
             tab.stopInspecting()
-            tab.webView.stopLoading()
-            tab.webView.navigationDelegate = nil
-            tab.webView.uiDelegate = nil
-            let controller = tab.webView.configuration.userContentController
-            controller.removeAllScriptMessageHandlers()
-            controller.removeAllScriptMessageHandlers(from: .defaultClient)
-            controller.removeAllScriptMessageHandlers(from: PageInspectorScript.world)
-            controller.removeAllUserScripts()
+            if let view = tab.loadedWebView {
+                view.stopLoading()
+                view.navigationDelegate = nil
+                view.uiDelegate = nil
+                let controller = view.configuration.userContentController
+                controller.removeAllScriptMessageHandlers()
+                controller.removeAllScriptMessageHandlers(from: .defaultClient)
+                controller.removeAllScriptMessageHandlers(from: PageInspectorScript.world)
+                controller.removeAllUserScripts()
+                view.removeFromSuperview()
+            }
             extensions.controller.didCloseTab(tab, windowIsClosing: true)
-            tab.webView.removeFromSuperview()
         }
         tabs.removeAll()
         activeTab = nil
@@ -702,15 +828,17 @@ final class BrowserStore: NSObject {
         endClearOnExitBackgroundTask()
         for tab in tabs {
             tab.stopInspecting()
-            tab.webView.stopLoading()
-            tab.webView.navigationDelegate = nil
-            tab.webView.uiDelegate = nil
-            let controller = tab.webView.configuration.userContentController
-            controller.removeAllScriptMessageHandlers()
-            controller.removeAllScriptMessageHandlers(from: .defaultClient)
-            controller.removeAllScriptMessageHandlers(from: PageInspectorScript.world)
+            if let view = tab.loadedWebView {
+                view.stopLoading()
+                view.navigationDelegate = nil
+                view.uiDelegate = nil
+                let controller = view.configuration.userContentController
+                controller.removeAllScriptMessageHandlers()
+                controller.removeAllScriptMessageHandlers(from: .defaultClient)
+                controller.removeAllScriptMessageHandlers(from: PageInspectorScript.world)
+                view.removeFromSuperview()
+            }
             extensions.controller.didCloseTab(tab, windowIsClosing: true)
-            tab.webView.removeFromSuperview()
         }
         tabs = []
         activeTab = nil
@@ -774,9 +902,9 @@ final class BrowserStore: NSObject {
                 let clearIDs = tabs
                 for tab in clearIDs {
                     tab.stopInspecting()
-                    tab.webView.stopLoading()
-                    tab.webView.navigationDelegate = nil
-                    tab.webView.uiDelegate = nil
+                    tab.loadedWebView?.stopLoading()
+                    tab.loadedWebView?.navigationDelegate = nil
+                    tab.loadedWebView?.uiDelegate = nil
                     extensions.controller.didCloseTab(tab, windowIsClosing: false)
                 }
                 tabs.removeAll()
@@ -811,14 +939,24 @@ final class BrowserStore: NSObject {
         downloads.refresh()
     }
 
-    func showToast(_ message: String) {
+    func showToast(_ message: String, undo: (() -> Void)? = nil) {
         toastTask?.cancel()
         toast = message
+        toastUndo = undo
         toastTask = Task {
-            try? await Task.sleep(for: .seconds(2.2))
+            try? await Task.sleep(for: .seconds(undo == nil ? 2.2 : 6))
             guard !Task.isCancelled else { return }
             toast = nil
+            toastUndo = nil
         }
+    }
+
+    func performToastUndo() {
+        guard let undo = toastUndo else { return }
+        toastTask?.cancel()
+        toast = nil
+        toastUndo = nil
+        undo()
     }
 
     func saveMedia(_ url: URL, to destination: SaveDestination, from tab: BrowserTab) {

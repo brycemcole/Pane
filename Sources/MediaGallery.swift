@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
@@ -318,9 +319,12 @@ struct MediaViewer: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var items: [ViewerItem]
     @State private var index: Int
+    @State private var playback = VideoPlayback()
     @State private var chrome = true
+    @State private var autoHid = false
     @State private var dismissDrag: CGFloat = 0
     @State private var priorAudioCategory: AVAudioSession.Category?
     @State private var activePiP = false
@@ -344,7 +348,14 @@ struct MediaViewer: View {
             Color.black.opacity(1 - min(abs(dismissDrag) / 500, 0.7)).ignoresSafeArea()
             viewerContent
         }
-        .overlay(alignment: .top) { if isVideo || chrome { topBar.transition(.opacity) } }
+        .overlay(alignment: .top) { topBar.modifier(ViewerChrome(visible: chrome)) }
+        .overlay(alignment: .bottom) {
+            if isVideo, playback.player != nil {
+                VideoControls(playback: playback)
+                    .modifier(ViewerChrome(visible: chrome))
+                    .transition(.opacity)
+            }
+        }
         .overlay(alignment: .top) {
             if let toast = store.toast {
                 Text(toast)
@@ -362,10 +373,24 @@ struct MediaViewer: View {
         .onChange(of: store.toast) { _, newValue in
             if let newValue { UIAccessibility.post(notification: .announcement, argument: newValue) }
         }
-        .statusBarHidden(!isVideo && !chrome)
+        .statusBarHidden(!chrome)
         .environment(\.colorScheme, .dark)
         .sensoryFeedback(.selection, trigger: index)
-        .onChange(of: index) { _, _ in dismissDrag = 0 }
+        .onChange(of: index) { _, _ in
+            dismissDrag = 0
+            if autoHid { showChrome() }
+        }
+        .onChange(of: playback.ended) { _, ended in
+            if ended { showChrome() }
+        }
+        .onChange(of: activePiP) { _, _ in showChrome() }
+        .task(id: "\(index)#\(chrome)#\(playback.isPlaying)#\(playback.isScrubbing)#\(playback.interactions)#\(activePiP)") {
+            guard isVideo, chrome, playback.isPlaying, !playback.isScrubbing, !activePiP, !voiceOver else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            chrome = false
+            autoHid = true
+        }
         .confirmationDialog("Delete \(deletingItem?.title ?? "item")?", isPresented: Binding(
             get: { deletingItem != nil },
             set: { if !$0 { deletingItem = nil } }
@@ -400,19 +425,9 @@ struct MediaViewer: View {
             page(item, active: true)
                 .ignoresSafeArea()
         } else {
-            TabView(selection: $index) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { position, item in
-                    Group {
-                        if abs(position - index) <= 1 {
-                            page(item, active: position == index)
-                        } else {
-                            Color.black
-                        }
-                    }
-                    .tag(position)
-                }
+            MediaPager(ids: items.map(\.id), index: $index) { position in
+                page(items[position], active: position == index)
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
         }
     }
@@ -420,9 +435,33 @@ struct MediaViewer: View {
     @ViewBuilder
     private func page(_ item: ViewerItem, active: Bool) -> some View {
         if item.kind == .video {
-            VideoPage(item: item, active: active, referer: referer, onPiPChanged: { activePiP = $0 })
+            VideoPage(item: item, active: active, referer: referer, playback: playback, dismissDrag: dismissDrag, onTap: toggleChrome, onDrag: dragToDismiss, onPiPChanged: { activePiP = $0 })
         } else {
-            ZoomableImage(item: item, referer: referer, dismissDrag: $dismissDrag, onTap: { chrome.toggle() }, onDismiss: { dismiss() })
+            ZoomableImage(item: item, active: active, referer: referer, dismissDrag: dismissDrag, onTap: toggleChrome, onDrag: dragToDismiss)
+        }
+    }
+
+    private func toggleChrome() {
+        chrome.toggle()
+        autoHid = false
+    }
+
+    private func showChrome() {
+        chrome = true
+        autoHid = false
+    }
+
+    private func dragToDismiss(_ pan: UIPanGestureRecognizer) {
+        let y = pan.translation(in: nil).y
+        switch pan.state {
+        case .began, .changed:
+            dismissDrag = y
+        case .ended where abs(y) > 110 || (abs(y) > 40 && abs(y + pan.velocity(in: nil).y * 0.2) > 360):
+            dismiss()
+        case .ended, .cancelled, .failed:
+            withAnimation(reduceMotion ? .default : .spring(duration: 0.35, bounce: 0.15)) { dismissDrag = 0 }
+        default:
+            break
         }
     }
 
@@ -457,6 +496,7 @@ struct MediaViewer: View {
                 } label: {
                     Image(systemName: "ellipsis").font(.body.weight(.semibold)).frame(width: 44, height: 44)
                 }
+                .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .circle)
                 .accessibilityLabel("More Options")
             }
@@ -483,14 +523,156 @@ struct MediaViewer: View {
     }
 }
 
+private struct ViewerChrome: ViewModifier {
+    let visible: Bool
+
+    // Fade in place: removing the view would also close a menu opened from it.
+    func body(content: Content) -> some View {
+        content.opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
+    }
+}
+
+// A paged TabView skips items on quick swipes and a paging ScrollView loses its place on rotation.
+private struct MediaPager<Page: View>: UIViewControllerRepresentable {
+    let ids: [ViewerItem.ID]
+    @Binding var index: Int
+    @ViewBuilder let page: (Int) -> Page
+
+    final class Host: UIHostingController<AnyView> {
+        let id: ViewerItem.ID
+
+        init(id: ViewerItem.ID, view: AnyView) {
+            self.id = id
+            super.init(rootView: view)
+            safeAreaRegions = []
+            self.view.backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { nil }
+    }
+
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+        var pager: MediaPager
+        var environment: EnvironmentValues
+        var shown: ViewerItem.ID?
+        private let hosts = NSHashTable<Host>.weakObjects()
+
+        init(pager: MediaPager, environment: EnvironmentValues) {
+            self.pager = pager
+            self.environment = environment
+        }
+
+        private func content(_ position: Int) -> AnyView {
+            AnyView(pager.page(position).environment(\.self, environment))
+        }
+
+        private func host(_ position: Int) -> Host? {
+            guard pager.ids.indices.contains(position) else { return nil }
+            let host = Host(id: pager.ids[position], view: content(position))
+            hosts.add(host)
+            return host
+        }
+
+        private func neighbor(of controller: UIViewController, by step: Int) -> Host? {
+            guard let id = (controller as? Host)?.id, let position = pager.ids.firstIndex(of: id) else { return nil }
+            return host(position + step)
+        }
+
+        func show(in controller: UIPageViewController) {
+            guard let host = host(pager.index) else { return }
+            shown = host.id
+            controller.setViewControllers([host], direction: .forward, animated: false)
+        }
+
+        func refresh() {
+            for host in hosts.allObjects {
+                if let position = pager.ids.firstIndex(of: host.id) { host.rootView = content(position) }
+            }
+        }
+
+        func pageViewController(_ controller: UIPageViewController, viewControllerBefore current: UIViewController) -> UIViewController? { neighbor(of: current, by: -1) }
+
+        func pageViewController(_ controller: UIPageViewController, viewControllerAfter current: UIViewController) -> UIViewController? { neighbor(of: current, by: 1) }
+
+        func pageViewController(_ controller: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+            guard completed, let id = (controller.viewControllers?.first as? Host)?.id, let position = pager.ids.firstIndex(of: id) else { return }
+            shown = id
+            pager.index = position
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(pager: self, environment: EnvironmentValues()) }
+
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let controller = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        context.coordinator.environment = context.environment
+        controller.dataSource = context.coordinator
+        controller.delegate = context.coordinator
+        context.coordinator.show(in: controller)
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIPageViewController, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.pager = self
+        coordinator.environment = context.environment
+        coordinator.refresh()
+        // Only a deletion changes the current item from outside the pager.
+        if ids.indices.contains(index), coordinator.shown != ids[index] { coordinator.show(in: controller) }
+    }
+}
+
+private struct ViewerPan: UIGestureRecognizerRepresentable {
+    let shouldBegin: (CGPoint) -> Bool
+    let handle: (UIPanGestureRecognizer) -> Void
+
+    static func isVertical(_ delta: CGPoint) -> Bool { abs(delta.y) > abs(delta.x) }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(shouldBegin: shouldBegin)
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.delegate = context.coordinator
+        pan.maximumNumberOfTouches = 1
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.shouldBegin = shouldBegin
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        handle(recognizer)
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var shouldBegin: (CGPoint) -> Bool
+
+        init(shouldBegin: @escaping (CGPoint) -> Bool) { self.shouldBegin = shouldBegin }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            return shouldBegin(pan.translation(in: nil))
+        }
+
+        // The pager waits for this pan to decline before it turns the page.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            other is UIPanGestureRecognizer && other.view is UIScrollView
+        }
+    }
+}
+
 private struct ZoomableImage: View {
     @Environment(BrowserStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: ViewerItem
+    let active: Bool
     let referer: URL?
-    @Binding var dismissDrag: CGFloat
+    let dismissDrag: CGFloat
     let onTap: () -> Void
-    let onDismiss: () -> Void
+    let onDrag: (UIPanGestureRecognizer) -> Void
     @State private var image: UIImage?
     @State private var loadFailed = false
     @State private var reloadToken = 0
@@ -526,21 +708,25 @@ private struct ZoomableImage: View {
             .frame(width: proxy.size.width, height: proxy.size.height)
             .contentShape(.rect)
             .gesture(magnify(in: proxy.size))
-            .simultaneousGesture(drag(in: proxy.size), isEnabled: scale <= 1.05)
-            .highPriorityGesture(drag(in: proxy.size), isEnabled: scale > 1.05)
+            .gesture(ViewerPan(shouldBegin: { canPan($0, in: proxy.size) }, handle: { pan($0, in: proxy.size) }))
             .onTapGesture(count: 2) { toggleZoom() }
             .onTapGesture { onTap() }
         }
         .task(id: "\(item.url.absoluteString)#\(reloadToken)") {
             image = nil
             loadFailed = false
-            scale = 1; lastScale = 1; offset = .zero; lastOffset = .zero
+            resetZoom()
             let isPrivate = store.activeTab?.isPrivate ?? store.privateMode
             let loaded = await MediaLoader.image(at: item.url, referer: referer, maxPixel: 3200, cacheToDisk: !isPrivate)
             guard !Task.isCancelled else { return }
             image = loaded
             loadFailed = loaded == nil
         }
+        .onChange(of: active) { _, active in if !active { resetZoom() } }
+    }
+
+    private func resetZoom() {
+        scale = 1; lastScale = 1; offset = .zero; lastOffset = .zero
     }
 
     private func clamp(_ value: CGSize, in size: CGSize) -> CGSize {
@@ -550,7 +736,7 @@ private struct ZoomableImage: View {
 
     private func toggleZoom() {
         withAnimation(reduceMotion ? .default : .smooth(duration: 0.3)) {
-            if scale > 1 { scale = 1; lastScale = 1; offset = .zero; lastOffset = .zero } else { scale = 2.5; lastScale = 2.5 }
+            if scale > 1 { resetZoom() } else { scale = 2.5; lastScale = 2.5 }
         }
     }
 
@@ -559,88 +745,293 @@ private struct ZoomableImage: View {
             .onChanged { scale = min(max(lastScale * $0.magnification, 0.8), 6) }
             .onEnded { _ in
                 withAnimation(reduceMotion ? .default : .smooth(duration: 0.25)) {
-                    if scale < 1.05 { scale = 1; offset = .zero; lastOffset = .zero } else { offset = clamp(offset, in: size) }
+                    if scale < 1.15 { scale = 1; offset = .zero; lastOffset = .zero } else { offset = clamp(offset, in: size) }
                 }
                 lastScale = scale
                 lastOffset = offset
             }
     }
 
-    private func drag(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 10)
-            .onChanged { value in
-                if scale > 1 {
-                    offset = clamp(CGSize(width: lastOffset.width + value.translation.width, height: lastOffset.height + value.translation.height), in: size)
-                } else if abs(value.translation.height) > abs(value.translation.width) || dismissDrag != 0 {
-                    dismissDrag = value.translation.height
-                }
-            }
-            .onEnded { value in
-                if scale > 1 {
-                    lastOffset = offset
-                } else if abs(dismissDrag) > 110 || abs(value.predictedEndTranslation.height) > 360 && abs(dismissDrag) > 40 {
-                    onDismiss()
-                } else {
-                    withAnimation(reduceMotion ? .default : .spring(duration: 0.35, bounce: 0.15)) { dismissDrag = 0 }
-                }
-            }
+    private func canPan(_ delta: CGPoint, in size: CGSize) -> Bool {
+        let vertical = ViewerPan.isVertical(delta)
+        guard scale > 1.05, !vertical else { return vertical }
+        // Swiping past the edge of a zoomed photo turns the page.
+        let maxX = size.width * (scale - 1) / 2 - 0.5
+        return delta.x > 0 ? offset.width < maxX : offset.width > -maxX
+    }
+
+    private func pan(_ pan: UIPanGestureRecognizer, in size: CGSize) {
+        guard scale > 1 else { return onDrag(pan) }
+        switch pan.state {
+        case .began, .changed:
+            let delta = pan.translation(in: nil)
+            offset = clamp(CGSize(width: lastOffset.width + delta.x, height: lastOffset.height + delta.y), in: size)
+        default:
+            lastOffset = offset
+        }
     }
 }
 
-private struct NativeVideoPlayer: UIViewControllerRepresentable {
-    let player: AVPlayer?
+@Observable
+private final class VideoPlayback {
+    private(set) var player: AVPlayer?
+    private(set) var isPlaying = false
+    private(set) var isBuffering = false
+    private(set) var isReady = false
+    private(set) var isScrubbing = false
+    private(set) var ended = false
+    private(set) var failed = false
+    private(set) var time = 0.0
+    private(set) var duration = 0.0
+    private(set) var interactions = 0
+    var speed: Float = 1 {
+        didSet {
+            interactions += 1
+            player?.defaultRate = speed
+            if isPlaying { player?.rate = speed }
+        }
+    }
+    @ObservationIgnored weak var pictureInPicture: AVPictureInPictureController?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var observations: [AnyCancellable] = []
+    @ObservationIgnored private var seeking = false
+    @ObservationIgnored private var resumeAfterScrub = false
+
+    func attach(_ next: AVPlayer) {
+        guard player !== next else { return }
+        if let player { detach(player) }
+        player = next
+        next.defaultRate = speed
+        timeObserver = next.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] now in
+            MainActor.assumeIsolated {
+                guard let self, !self.seeking, !self.isScrubbing, now.isNumeric else { return }
+                self.time = now.seconds
+            }
+        }
+        observations = [
+            next.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main).sink { [weak self] status in
+                self?.isPlaying = status != .paused
+                self?.isBuffering = status == .waitingToPlayAtSpecifiedRate
+                if status == .playing { self?.ended = false }
+            },
+        ]
+        guard let item = next.currentItem else { return }
+        observations += [
+            item.publisher(for: \.duration).receive(on: DispatchQueue.main).sink { [weak self] in
+                self?.duration = $0.isNumeric ? $0.seconds : 0
+            },
+            item.publisher(for: \.status).receive(on: DispatchQueue.main).sink { [weak self] in
+                self?.failed = $0 == .failed
+                self?.isReady = $0 == .readyToPlay
+            },
+            NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification, object: item).receive(on: DispatchQueue.main).sink { [weak self] _ in
+                self?.ended = true
+            },
+        ]
+    }
+
+    func detach(_ old: AVPlayer) {
+        guard player === old else { return }
+        if let timeObserver { old.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        observations = []
+        player = nil
+        isPlaying = false; isBuffering = false; isReady = false; isScrubbing = false; ended = false; failed = false
+        seeking = false; resumeAfterScrub = false
+        time = 0; duration = 0
+    }
+
+    func togglePlay() {
+        guard let player else { return }
+        if isPlaying { return player.pause() }
+        if ended || (duration > 0 && time >= duration - 0.1) { seek(to: 0) }
+        player.play()
+    }
+
+    func skip(_ seconds: Double) {
+        interactions += 1
+        seek(to: time + seconds)
+    }
+
+    func scrub(_ editing: Bool) {
+        isScrubbing = editing
+        if editing {
+            resumeAfterScrub = isPlaying
+            player?.pause()
+        } else if resumeAfterScrub {
+            player?.play()
+        }
+    }
+
+    func seek(to seconds: Double) {
+        guard let player else { return }
+        time = min(max(seconds, 0), duration)
+        ended = false
+        // A seek already running picks up the newest time when it lands.
+        guard !seeking else { return }
+        seeking = true
+        let target = time
+        let tolerance = CMTime(value: 1, timescale: 20)
+        Task {
+            await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
+            guard self.player === player else { return }
+            seeking = false
+            if time != target { seek(to: time) }
+        }
+    }
+}
+
+private struct VideoControls: View {
+    let playback: VideoPlayback
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if playback.duration > 0 {
+                HStack(spacing: 10) {
+                    Text(MediaLoader.format(duration: playback.time.rounded(.down)))
+                        .frame(minWidth: 38, alignment: .leading)
+                    Slider(value: Binding(get: { min(playback.time, playback.duration) }, set: { playback.seek(to: $0) }), in: 0...playback.duration) {
+                        playback.scrub($0)
+                    }
+                    .tint(.white)
+                    .accessibilityLabel("Position")
+                    .accessibilityValue("\(MediaLoader.format(duration: playback.time.rounded(.down))) of \(MediaLoader.format(duration: playback.duration))")
+                    Text(MediaLoader.format(duration: playback.duration))
+                        .frame(minWidth: 38, alignment: .trailing)
+                }
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+            }
+            ZStack {
+                HStack(spacing: 12) {
+                    button("Back 10 Seconds", "gobackward.10", font: .title3) { playback.skip(-10) }
+                    button(playback.isPlaying ? "Pause" : "Play", playback.isPlaying ? "pause.fill" : "play.fill", font: .title) { playback.togglePlay() }
+                    button("Forward 10 Seconds", "goforward.10", font: .title3) { playback.skip(10) }
+                }
+                HStack(spacing: 0) {
+                    RoutePicker().frame(width: 44, height: 44)
+                    Spacer()
+                    Menu {
+                        Picker("Playback Speed", selection: Binding(get: { playback.speed }, set: { playback.speed = $0 })) {
+                            ForEach([0.5, 1, 1.25, 1.5, 2] as [Float], id: \.self) { speed in
+                                Text("\(speed.formatted())×").tag(speed)
+                            }
+                        }
+                    } label: {
+                        symbol("gauge.with.dots.needle.67percent", font: .body)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Playback Speed")
+                    .accessibilityValue("\(playback.speed.formatted())×")
+                    if AVPictureInPictureController.isPictureInPictureSupported() {
+                        button("Picture in Picture", "pip.enter", font: .body) { playback.pictureInPicture?.startPictureInPicture() }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+        .padding(.bottom, 6)
+        .glassEffect(.regular, in: .rect(cornerRadius: 28))
+        .frame(maxWidth: 460)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+
+    private func button(_ title: String, _ icon: String, font: Font, action: @escaping () -> Void) -> some View {
+        Button(action: action) { symbol(icon, font: font) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+    }
+
+    private func symbol(_ icon: String, font: Font) -> some View {
+        Image(systemName: icon)
+            .font(font)
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 44, height: 44)
+            .contentShape(.rect)
+    }
+}
+
+private struct RoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.prioritizesVideoDevices = true
+        picker.tintColor = .white
+        return picker
+    }
+
+    func updateUIView(_ picker: AVRoutePickerView, context: Context) {}
+}
+
+private struct PlayerSurface: UIViewRepresentable {
+    let player: AVPlayer
     let detached: Bool
+    let playback: VideoPlayback
     let onPiPChanged: (Bool) -> Void
 
-    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
-        var onPiPChanged: (Bool) -> Void
-        var isPiPActive = false
+    final class LayerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
 
-        init(onPiPChanged: @escaping (Bool) -> Void) {
-            self.onPiPChanged = onPiPChanged
+    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
+        // Keeps a floating video alive after the viewer closes.
+        private static var floating: Coordinator?
+        let view = LayerView()
+        var pictureInPicture: AVPictureInPictureController?
+        var onPiPChanged: (Bool) -> Void = { _ in }
+        var isPiPActive = false
+        var dismantled = false
+
+        func stop() {
+            let player = view.playerLayer.player
+            view.playerLayer.player = nil
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
         }
 
-        func playerViewControllerDidStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+            Self.floating = self
             isPiPActive = true
             onPiPChanged(true)
         }
 
-        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
             isPiPActive = false
             onPiPChanged(false)
+            if dismantled { stop() }
+            Self.floating = nil
+        }
+
+        func pictureInPictureController(_ controller: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+            completionHandler(!dismantled)
         }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPiPChanged: onPiPChanged)
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> LayerView {
+        let coordinator = context.coordinator
+        // Touches go to the page, which handles taps and drags.
+        coordinator.view.isUserInteractionEnabled = false
+        coordinator.pictureInPicture = AVPictureInPictureController(playerLayer: coordinator.view.playerLayer)
+        coordinator.pictureInPicture?.delegate = coordinator
+        return coordinator.view
     }
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.delegate = context.coordinator
-        controller.player = detached ? nil : player
-        controller.showsPlaybackControls = true
-        controller.allowsPictureInPicturePlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = false
-        controller.entersFullScreenWhenPlaybackBegins = false
-        controller.exitsFullScreenWhenPlaybackEnds = false
-        controller.view.backgroundColor = .black
-        return controller
+    func updateUIView(_ view: LayerView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onPiPChanged = onPiPChanged
+        let target = detached && !coordinator.isPiPActive ? nil : player
+        if view.playerLayer.player !== target { view.playerLayer.player = target }
+        if playback.player === player { playback.pictureInPicture = coordinator.pictureInPicture }
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
-        context.coordinator.onPiPChanged = onPiPChanged
-        let target = (detached && !context.coordinator.isPiPActive) ? nil : player
-        if controller.player !== target {
-            controller.player = target
-        }
-    }
-
-    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
-        guard !coordinator.isPiPActive else { return }
-        controller.player?.pause()
-        controller.player?.replaceCurrentItem(with: nil)
-        controller.player = nil
+    static func dismantleUIView(_ view: LayerView, coordinator: Coordinator) {
+        coordinator.dismantled = true
+        if !coordinator.isPiPActive { coordinator.stop() }
     }
 }
 
@@ -650,8 +1041,13 @@ private struct VideoPage: View {
     let item: ViewerItem
     let active: Bool
     let referer: URL?
-    var onPiPChanged: (Bool) -> Void = { _ in }
+    let playback: VideoPlayback
+    let dismissDrag: CGFloat
+    let onTap: () -> Void
+    let onDrag: (UIPanGestureRecognizer) -> Void
+    let onPiPChanged: (Bool) -> Void
     @State private var player: AVPlayer?
+    @State private var poster: UIImage?
     @State private var loadFailed = false
     @State private var reloadToken = 0
     @State private var detached = false
@@ -660,12 +1056,19 @@ private struct VideoPage: View {
 
     var body: some View {
         ZStack {
-            Color.black
+            Color.clear
+            if let poster, !loadFailed, !isPiPActive {
+                Image(uiImage: poster).resizable().scaledToFit().accessibilityHidden(true)
+            }
             if let player {
-                NativeVideoPlayer(player: player, detached: detached) { pip in
+                PlayerSurface(player: player, detached: detached, playback: playback) { pip in
                     isPiPActive = pip
                     onPiPChanged(pip)
+                    if !pip, !active { teardown() }
                 }
+                .accessibilityElement()
+                .accessibilityLabel(item.title)
+                if active, playback.isBuffering || (!playback.isReady && poster == nil) { ProgressView().tint(.white) }
             } else if loadFailed {
                 ContentUnavailableView {
                     Label("Couldn’t Play Video", systemImage: "video.slash")
@@ -675,11 +1078,18 @@ private struct VideoPage: View {
                     Button("Try Again") { reloadToken &+= 1 }
                         .buttonStyle(.bordered)
                 }
-            } else {
+            } else if poster == nil {
                 ProgressView().tint(.white)
             }
         }
+        .offset(y: dismissDrag)
+        .contentShape(.rect)
+        .onTapGesture { onTap() }
+        .gesture(ViewerPan(shouldBegin: { ViewerPan.isVertical($0) }, handle: onDrag))
         .ignoresSafeArea()
+        .task(id: item.url) {
+            poster = item.isLocal ? await MediaLoader.thumbnail(for: item.url, size: 480) : nil
+        }
         .task(id: "\(item.url.absoluteString)#\(active)#\(reloadToken)") {
             if active {
                 if player == nil {
@@ -701,6 +1111,7 @@ private struct VideoPage: View {
                     if item.isLocal { created.automaticallyWaitsToMinimizeStalling = false }
                     player = created
                 }
+                if let player { playback.attach(player) }
                 if scenePhase == .active {
                     detached = false
                     player?.play()
@@ -710,6 +1121,11 @@ private struct VideoPage: View {
             }
         }
         .onChange(of: item.url) { _, _ in teardown(force: true) }
+        .onChange(of: playback.failed) { _, failed in
+            guard active, failed else { return }
+            teardown(force: true)
+            loadFailed = true
+        }
         .onChange(of: scenePhase) { _, phase in
             guard active, !isPiPActive else { return }
             switch phase {
@@ -741,6 +1157,7 @@ private struct VideoPage: View {
         resumeAfterSwap = false
         detached = false
         guard force || !isPiPActive else { return }
+        if let player { playback.detach(player) }
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil

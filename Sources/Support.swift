@@ -581,6 +581,16 @@ nonisolated func safeWrite(_ data: Data, to url: URL, options: Data.WritingOptio
     }
 }
 
+extension String {
+    var searchWords: [String] { lowercased().split(whereSeparator: \.isWhitespace).map(String.init) }
+}
+
+/// True when every word appears somewhere in the fields, in any order.
+func matchesSearch(_ words: [String], in fields: String...) -> Bool {
+    let lowered = fields.map { $0.lowercased() }
+    return words.allSatisfy { word in lowered.contains { $0.contains(word) } }
+}
+
 extension URL {
     private static let trackingParamPrefixes = ["utm_", "mc_", "oly_", "vero_", "hsa_", "_hs"]
     private static let trackingParamNames: Set<String> = [

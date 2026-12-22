@@ -15,13 +15,9 @@ struct ReadingListContentView: View {
 
     private var filtered: [ReadingListItem] {
         let base = showUnreadOnly ? store.readingList.items.filter { !$0.isRead } : store.readingList.items
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter {
-            $0.title.lowercased().contains(q)
-                || $0.url.absoluteString.lowercased().contains(q)
-                || $0.excerpt.lowercased().contains(q)
-        }
+        let words = search.searchWords
+        guard !words.isEmpty else { return base }
+        return base.filter { matchesSearch(words, in: $0.title, $0.url.absoluteString, $0.excerpt) }
     }
 
     var body: some View {

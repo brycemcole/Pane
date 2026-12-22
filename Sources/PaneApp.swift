@@ -27,8 +27,11 @@ struct PaneApp: App {
             }
             .environment(profiles)
             .task(id: scenePhase == .active) {
-                if scenePhase == .active { await profiles.cloud.whileActive(profiles) }
+                guard scenePhase == .active else { return }
+                profiles.openSharedLinks()
+                await profiles.cloud.whileActive(profiles)
             }
+            .task(id: profiles.widgetFavorites) { await profiles.updateWidget(profiles.widgetFavorites) }
             .onChange(of: scenePhase) { _, phase in
                 if !profiles.locked {
                     profiles.browser.scenePhaseChanged(phase)

@@ -14,7 +14,7 @@ extension BrowserStore {
             controllers[ObjectIdentifier(config.userContentController)] = config.userContentController
         }
         for tab in tabs {
-            let controller = tab.webView.configuration.userContentController
+            guard let controller = tab.loadedWebView?.configuration.userContentController else { continue }
             controllers[ObjectIdentifier(controller)] = controller
         }
         for controller in controllers.values {

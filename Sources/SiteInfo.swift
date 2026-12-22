@@ -115,7 +115,7 @@ final class SiteInfoStore {
         }
         if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local")
             || host == "::1" || host == "0:0:0:0:0:0:0:1"
-            || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            || host.hasPrefix("fe80:") || (host.contains(":") && (host.hasPrefix("fc") || host.hasPrefix("fd"))) {
             return false
         }
         let octets = host.split(separator: ".").compactMap { Int($0) }

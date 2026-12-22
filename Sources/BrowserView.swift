@@ -1,6 +1,9 @@
+import PhotosUI
+import AVFoundation
 import SwiftUI
 import WebKit
 import LinkPresentation
+import Network
 
 enum BrowserSheet: String, Identifiable {
     case tabs, library, bookmarks, favorites, readingList, history, downloads, media, extensions, settings, summary, perSiteSettings, blockedElements, pageMenu, askPage
@@ -60,7 +63,8 @@ private enum WebsiteText {
     }
 
     static func url(in text: String) -> URL? {
-        display(text).flatMap { URL(string: "https://\($0)") }
+        BrowserStore.typedAddress(text.trimmingCharacters(in: .whitespaces))
+            ?? display(text).flatMap { URL(string: "https://\($0)") }
     }
 }
 
@@ -151,6 +155,7 @@ struct BrowserView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var barGlassNS
     @Namespace private var topGlassNS
+    @State private var morePresented = false
     @State private var sheet: BrowserSheet?
     @State private var askTab: BrowserTab?
     @State private var queuedSheet: BrowserSheet?
@@ -210,6 +215,7 @@ struct BrowserView: View {
                     if !editing && !pageKeyboardVisible { stableBottomSafeArea = newBottom }
                 }
         }
+        .allowsHitTesting(sheet == nil && !morePresented)
         .userActivity(NSUserActivityTypeBrowsingWeb, isActive: handoffURL != nil) { activity in
             guard let url = handoffURL else { return }
             activity.webpageURL = url
@@ -236,6 +242,14 @@ struct BrowserView: View {
                 queueSheet(requested)
             }
             store.requestedSheet = nil
+        }
+        .onChange(of: store.wantsAddressFocus, initial: true) { _, wanted in
+            guard wanted else { return }
+            store.wantsAddressFocus = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard !store.isLocked else { return }
+                queueAfterSheetDismiss(beginEditing)
+            }
         }
         .onChange(of: store.dismissSwitcherTrigger) { _, _ in
             dismissSwitcherIfNeeded()
@@ -275,7 +289,11 @@ struct BrowserView: View {
             Button("Download Again") { store.downloads.resolveDuplicate(download: true) }
             Button("Cancel", role: .cancel) { store.downloads.resolveDuplicate(download: false) }
         } message: { Text($0.message) }
-        .sheet(item: $sheet, onDismiss: drainQueuedPresentation) { sheetContent($0).environment(store) }
+        .sheet(item: $sheet, onDismiss: drainQueuedPresentation) { presented in
+            sheetContent(presented)
+                .environment(store)
+                .presentationBackgroundInteraction(.disabled)
+        }
         .alert(extensions.permissionRequest?.title ?? "", isPresented: Binding(
             get: { extensions.permissionRequest != nil && sheet != .extensions },
             set: { if !$0 { extensions.resolvePermission(false) } }
@@ -486,28 +504,27 @@ struct BrowserView: View {
         ZStack {
             pageStack(pageInsets: pageInsets)
                 .ignoresSafeArea(.keyboard, edges: .bottom)
+                .allowsHitTesting(!editing)
                 .modifier(PageLiftModifier(motion: switcherMotion, tab: tab, reduceMotion: reduceMotion))
                 .ignoresSafeArea()
 
             if editing {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
+                    .contentShape(.rect)
                     .onTapGesture { endEditing() }
             }
 
-            Color.clear
-                .allowsHitTesting(false)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if store.settings.tabBarStyle == .top {
-                        topAddressChrome
-                            .modifier(BottomBarLiftModifier(motion: switcherMotion))
-                    }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    bottomChrome(bottomSafe: bottomSafe)
+            VStack(spacing: 0) {
+                if store.settings.tabBarStyle == .top {
+                    topAddressChrome
                         .modifier(BottomBarLiftModifier(motion: switcherMotion))
                 }
-                .ignoresSafeArea(editing ? [] : .keyboard, edges: .bottom)
+                Spacer(minLength: 0)
+                bottomChrome(bottomSafe: bottomSafe)
+                    .modifier(BottomBarLiftModifier(motion: switcherMotion))
+            }
+            .ignoresSafeArea(editing ? [] : .keyboard, edges: .bottom)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { updatePageKeyboard(from: $0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { updatePageKeyboard(from: $0) }
@@ -586,6 +603,7 @@ struct BrowserView: View {
         }
         .id(switcherMotion.isOpen)
         .frame(maxWidth: chromeMaxWidth)
+        .background { ChromeTouchShield() }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 14)
         .padding(.top, 6)
@@ -664,6 +682,9 @@ struct BrowserView: View {
             }
         }
         .frame(maxWidth: chromeMaxWidth)
+        .background {
+            if !compactBar || editing || tab?.inspector != nil { ChromeTouchShield() }
+        }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, !editing && store.settings.tabBarStyle == .compact && tab?.inspector == nil ? 33 : 14)
         .padding(.bottom, editing ? 8 : CGFloat(bottomPad))
@@ -864,6 +885,7 @@ struct BrowserView: View {
 
     private var classicToolbar: some View {
         ClassicToolbarView(
+            morePresented: $morePresented,
             onBack: {
                 guard let tab else { return }
                 if tab.canGoBack { tab.webView.goBack() } else {
@@ -1124,10 +1146,9 @@ struct BrowserView: View {
 
     private var addressField: some View {
         HStack(spacing: 8) {
-            if let typedSite = WebsiteText.url(in: query) {
-                Favicon(url: typedSite, size: 22, cachedOnly: store.privateMode)
-            } else {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 22, height: 22)
+            ImageSearchControls(showCamera: query.isEmpty) { request in
+                endEditing()
+                store.newTab().load(request)
             }
             TextField(store.privateMode ? "Private Search" : "Search or enter website", text: $query, selection: $selection)
                 .font(.body)
@@ -1195,18 +1216,20 @@ struct BrowserView: View {
         }
         let q = query == initialQuery ? "" : query.trimmingCharacters(in: .whitespaces)
         if !q.isEmpty {
-            let lower = q.lowercased()
-            let matchingTabs = store.visibleTabs.filter { candidate in
+            let words = q.searchWords
+            let otherGroups = store.privateMode ? [] : store.tabs.filter { !$0.isPrivate && $0.groupID != store.activeGroupID }
+            let matchingTabs = (store.visibleTabs + otherGroups).filter { candidate in
                 guard candidate !== tab, let url = candidate.url else { return false }
-                return candidate.displayTitle.lowercased().contains(lower)
-                    || url.absoluteString.lowercased().contains(lower)
+                return matchesSearch(words, in: candidate.displayTitle, url.absoluteString)
             }
             for openTab in matchingTabs.prefix(2) {
+                let inOtherGroup = !openTab.isPrivate && openTab.groupID != store.activeGroupID
+                let groupName = store.tabGroups.first { $0.id == openTab.groupID }?.name ?? "Tabs"
                 rows.append(Suggestion(
                     id: "tab-\(openTab.id.uuidString)",
                     kind: .openTab,
                     title: openTab.displayTitle,
-                    subtitle: "Switch to Tab · \(openTab.url.map(displayHost(for:)) ?? "")",
+                    subtitle: (inOtherGroup ? "Switch to Tab in \(groupName)" : "Switch to Tab") + " · \(openTab.url.map(displayHost(for:)) ?? "")",
                     url: openTab.url,
                     tabID: openTab.id
                 ))
@@ -1223,8 +1246,8 @@ struct BrowserView: View {
                 for bookmark in store.bookmarks.favorites.prefix(4) { addPage(bookmark.title, bookmark.url) }
                 for entry in store.history.recent(limit: 4) { addPage(entry.title, entry.url) }
             } else {
-                let lower = q.lowercased()
-                for bookmark in store.bookmarks.searchable where bookmark.title.lowercased().contains(lower) || bookmark.url.absoluteString.lowercased().contains(lower) {
+                let words = q.searchWords
+                for bookmark in store.bookmarks.searchable where matchesSearch(words, in: bookmark.title, bookmark.url.absoluteString) {
                     addPage(bookmark.title, bookmark.url)
                 }
                 for entry in store.history.search(q, limit: 6) where !SearchEngine.isSearchResultsURL(entry.url) { addPage(entry.title, entry.url) }
@@ -1504,6 +1527,7 @@ struct BrowserView: View {
 
     private var moreMenu: some View {
         BrowserMoreMenu(
+            morePresented: $morePresented,
             isCircleGlass: true,
             onNewTab: {
                 store.newTab()
@@ -1525,14 +1549,29 @@ struct BrowserView: View {
     @ViewBuilder
     private var toast: some View {
         if let message = store.toast {
-            Text(message)
+            HStack(spacing: 0) {
+                Text(message)
+                    .padding(.leading, 18)
+                    .padding(.trailing, store.toastUndo == nil ? 18 : 6)
+                    .padding(.vertical, 11)
+                if store.toastUndo != nil {
+                    Button { store.performToastUndo() } label: {
+                        Text("Undo")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.tint)
+                            .padding(.leading, 8)
+                            .padding(.trailing, 18)
+                            .frame(minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
                 .id(message)
                 .font(.subheadline.weight(.medium))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
                 .glassEffect(.regular, in: .capsule)
                 .padding(.top, switcherMotion.isOpen ? 62 : (store.settings.tabBarStyle == .top && !compactBar ? topBarHeight + 4 : 8))
-                .allowsHitTesting(false)
+                .allowsHitTesting(store.toastUndo != nil)
                 .onAppear { AccessibilityNotification.Announcement(message).post() }
                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
         }
@@ -1632,7 +1671,7 @@ struct NavIconButton: View {
     }
 }
 
-private nonisolated enum FaviconCache {
+nonisolated enum FaviconCache {
     nonisolated(unsafe) private static let memory: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 250
@@ -1723,17 +1762,26 @@ struct WebViewContainer: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            attach()
+            layoutWebView()
         }
 
-        func attach() {
-            guard let webView, !bounds.isEmpty else { return }
-            if webView.superview !== self {
-                for case let other as WKWebView in subviews { other.removeFromSuperview() }
-                webView.transform = .identity
-                webView.frame = bounds
-                addSubview(webView)
+        // Outgoing and incoming hosts can overlap during a transition.
+        // Only a SwiftUI update may transfer ownership between them.
+        func display(_ view: WKWebView, insets: EdgeInsets) {
+            pendingInsets = insets
+            if webView !== view {
+                if webView?.superview === self { webView?.removeFromSuperview() }
+                webView = view
+                view.transform = .identity
+                if !bounds.isEmpty { view.frame = bounds }
+                addSubview(view)
+                setNeedsLayout()
             }
+            layoutWebView()
+        }
+
+        private func layoutWebView() {
+            guard let webView, webView.superview === self, !bounds.isEmpty else { return }
             if webView.transform == .identity, webView.frame != bounds { webView.frame = bounds }
             applyInsets()
         }
@@ -1765,16 +1813,14 @@ struct WebViewContainer: UIViewRepresentable {
     func updateUIView(_ view: HostView, context: Context) {
         context.coordinator.track(tab.webView.scrollView)
         context.coordinator.container = self
-        let webView = tab.webView
-        let needsAttach = view.webView !== webView || webView.superview !== view
-        view.webView = webView
-        view.pendingInsets = insets
-        view.attach()
-        if needsAttach { view.setNeedsLayout() }
+        view.display(tab.webView, insets: insets)
     }
 
     static func dismantleUIView(_ view: HostView, coordinator: Coordinator) {
         coordinator.track(nil)
+        coordinator.container = nil
+        if view.webView?.superview === view { view.webView?.removeFromSuperview() }
+        view.webView = nil
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -1910,7 +1956,9 @@ private struct ActivePageView: View {
                     }
                     if tab.url == nil {
                         StartPage(open: onOpenURL)
-                            .safeAreaPadding(insets)
+                            .contentShape(.rect)
+                            .clipped()
+                            .padding(insets)
                     } else if let error = tab.loadError {
                         PageErrorView(
                             error: error,
@@ -1971,6 +2019,21 @@ private struct PageErrorView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .background(Color(.systemBackground))
+        .task(id: error) {
+            guard error.isOffline else { return }
+            // A fresh error with a working connection means retrying now would only fail again.
+            var canRetry = Date.now.timeIntervalSince(error.date) > 5
+            for await path in NWPathMonitor() {
+                if path.status != .satisfied {
+                    canRetry = true
+                } else if canRetry {
+                    // Wi-Fi reports ready slightly before requests succeed.
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if !Task.isCancelled { retry() }
+                    return
+                }
+            }
+        }
     }
 }
 
@@ -2206,6 +2269,12 @@ private struct PageClip: Shape {
     }
 }
 
+// Capture touches in the spaces between glass controls without competing with their gestures.
+private struct ChromeTouchShield: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView { UIView() }
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
 private struct BottomBarLiftModifier: ViewModifier {
     let motion: SwitcherMotion
 
@@ -2257,6 +2326,7 @@ private struct BrowserKeyboardShortcuts: View {
 }
 
 private struct ClassicToolbarView: View {
+    @Binding var morePresented: Bool
     @Environment(BrowserStore.self) private var store
     let onBack: () -> Void
     let onOpenBookmarks: () -> Void
@@ -2326,6 +2396,7 @@ private struct ClassicToolbarView: View {
             Spacer(minLength: 0)
 
             BrowserMoreMenu(
+                morePresented: $morePresented,
                 isCircleGlass: false,
                 onNewTab: onNewTab,
                 onOpenSwitcher: onOpenTabs,
@@ -2351,6 +2422,7 @@ private struct ClassicToolbarView: View {
 }
 
 private struct BrowserMoreMenu: View {
+    @Binding var morePresented: Bool
     @Environment(BrowserStore.self) private var store
     let isCircleGlass: Bool
     let onNewTab: () -> Void
@@ -2408,13 +2480,76 @@ private struct BrowserMoreMenu: View {
         .buttonStyle(.plain)
         .accessibilityLabel("More")
 
-        if isCircleGlass {
-            menu
-                .glassEffect(.regular.interactive(), in: .circle)
-                .anchorPreference(key: DownloadDotAnchorKey.self, value: .bounds) { store.downloads.runningCount > 0 ? $0 : nil }
-        } else {
-            menu
+        Group {
+            if tab?.url == nil {
+                StartPageMenuButton(presented: $morePresented, menu: startPageMenu)
+                    .frame(width: 48, height: 48)
+            } else {
+                menu
+            }
         }
+        .glassEffect(isCircleGlass ? .regular.interactive() : .identity, in: .circle)
+        .anchorPreference(key: DownloadDotAnchorKey.self, value: .bounds) {
+            isCircleGlass && store.downloads.runningCount > 0 ? $0 : nil
+        }
+    }
+
+    private var startPageMenu: UIMenu {
+        func action(_ title: String, _ icon: String, perform: @escaping () -> Void) -> UIAction {
+            UIAction(title: title, image: UIImage(systemName: icon)) { _ in perform() }
+        }
+        let privacy = action("Private Browsing", "hand.raised") {
+            withAnimation(.smooth) { store.setPrivateMode(!store.privateMode) }
+        }
+        privacy.state = store.privateMode ? .on : .off
+        var sections = [
+            UIMenu(options: .displayInline, children: [
+                action(store.privateMode ? "New Private Tab" : "New Tab", "plus", perform: onNewTab),
+                action("Show All Tabs (\(store.visibleTabs.count))", "square.on.square", perform: onOpenSwitcher),
+                privacy
+            ])
+        ]
+        var library = [action("Library", "books.vertical") { onOpenSheet(.library) }]
+        if store.downloads.runningCount > 0 {
+            library.append(action("Downloads (\(store.downloads.runningCount))", "arrow.down.circle") { onOpenSheet(.downloads) })
+        }
+        sections.append(UIMenu(options: .displayInline, children: library))
+        let extensions = store.extensions.enabled.map { item in
+            let icon = store.extensions.action(for: item)?.icon(for: CGSize(width: 24, height: 24)) ?? item.icon
+            return UIAction(title: item.name, image: icon ?? UIImage(systemName: "puzzlepiece.extension")) { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { store.extensions.performAction(item) }
+            }
+        }
+        if !extensions.isEmpty { sections.append(UIMenu(options: .displayInline, children: extensions)) }
+        sections.append(UIMenu(options: .displayInline, children: [
+            action("Settings", "gearshape") { onOpenSheet(.settings) }
+        ]))
+        return UIMenu(children: sections)
+    }
+}
+
+private struct StartPageMenuButton: UIViewRepresentable {
+    @Binding var presented: Bool
+    let menu: UIMenu
+
+    func makeUIView(context: Context) -> MenuAnchorButton {
+        let button = MenuAnchorButton(type: .system)
+        button.setImage(UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)), for: .normal)
+        button.tintColor = .label
+        button.accessibilityLabel = "More"
+        button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
+        return button
+    }
+
+    func updateUIView(_ button: MenuAnchorButton, context: Context) {
+        if !presented { button.menu = menu }
+        button.onDisplay = { presented = true }
+        button.onEnd = { presented = false }
+    }
+
+    static func dismantleUIView(_ button: MenuAnchorButton, coordinator: ()) {
+        button.onEnd?()
     }
 }
 
@@ -2489,5 +2624,151 @@ private struct DownloadDot: View {
             .glassEffect(.regular.tint(.accentColor), in: .circle)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+private struct ImageSearchControls: View {
+    let showCamera: Bool
+    let search: (URLRequest) -> Void
+    @State private var camera = false
+    @State private var photos = false
+    @State private var files = false
+    @State private var photo: PhotosPickerItem?
+    @State private var upload: URLRequest?
+    @State private var failed = false
+    @State private var busy = false
+    @State private var cameraUnavailable = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Menu {
+                Section("Search with Google Lens") {
+                    Button("Camera", systemImage: "camera", action: takePhoto)
+                    Button("Photos", systemImage: "photo.on.rectangle") { photos = true }
+                    Button("Files", systemImage: "folder") { files = true }
+                }
+            } label: {
+                Group {
+                    if busy { ProgressView() } else { Image(systemName: "plus") }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(.rect)
+            }
+            .accessibilityLabel("Search by Image")
+            if showCamera {
+                Button(action: takePhoto) {
+                    Image(systemName: "camera").frame(width: 44, height: 44).contentShape(.rect)
+                }
+                .accessibilityLabel("Take Photo for Image Search")
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .padding(.horizontal, -10)
+        .photosPicker(isPresented: $photos, selection: $photo, matching: .images)
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            prepare { try await item.loadTransferable(type: Data.self) }
+        }
+        .fileImporter(isPresented: $files, allowedContentTypes: [.image]) { result in
+            switch result {
+            case .success(let url):
+                prepare {
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    return try Data(contentsOf: url, options: .mappedIfSafe)
+                }
+            case .failure: failed = true
+            }
+        }
+        .fullScreenCover(isPresented: $camera) {
+            SearchCamera { image in
+                camera = false
+                if let image { prepare { image.jpegData(compressionQuality: 0.95) } }
+            }.ignoresSafeArea()
+        }
+        .alert("Camera Unavailable", isPresented: $cameraUnavailable) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Check camera access in Settings or choose an image from Photos or Files.") }
+        .alert("Couldn’t Read Image", isPresented: $failed) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Choose another image and try again.") }
+        .alert("Send Image to Google Lens?", isPresented: Binding(
+            get: { upload != nil }, set: { if !$0 { upload = nil } }
+        ), presenting: upload) { request in
+            Button("Search") { search(request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in Text("Google will receive this image to find visual matches.") }
+    }
+
+    private func takePhoto() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            cameraUnavailable = true
+            return
+        }
+        Task {
+            camera = await AVCaptureDevice.requestAccess(for: .video)
+            cameraUnavailable = !camera
+        }
+    }
+
+    private func prepare(_ read: @escaping @Sendable () async throws -> Data?) {
+        busy = true
+        Task {
+            defer { busy = false }
+            let request = await Task.detached(priority: .userInitiated) {
+                guard let data = try? await read() else { return nil as URLRequest? }
+                return Self.lensRequest(data)
+            }.value
+            if let request { upload = request } else { failed = true }
+        }
+    }
+
+    nonisolated private static func lensRequest(_ data: Data) -> URLRequest? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.9) else { return nil }
+        let boundary = UUID().uuidString
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        var request = URLRequest(url: URL(string: "https://lens.google.com/v3/upload?ep=ccm&s=&st=\(timestamp)")!)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"encoded_image\"; filename=\"image.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8)
+        body.append(jpeg)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        request.httpBody = body
+        return request
+    }
+}
+
+private struct SearchCamera: UIViewControllerRepresentable {
+    let finish: (UIImage?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish) }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let finish: (UIImage?) -> Void
+        init(_ finish: @escaping (UIImage?) -> Void) { self.finish = finish }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { finish(nil) }
+
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            finish(info[.originalImage] as? UIImage)
+        }
     }
 }

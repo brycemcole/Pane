@@ -10,10 +10,10 @@ struct HistoryListContentView: View {
     let onOpen: (URL) -> Void
 
     private var groups: [(day: Date, entries: [HistoryEntry])] {
-        let q = search.lowercased()
+        let words = search.searchWords
         let visible = store.history.visibleEntries
-        let filtered = q.isEmpty ? visible : visible.filter {
-            $0.title.lowercased().contains(q) || $0.url.absoluteString.lowercased().contains(q)
+        let filtered = words.isEmpty ? visible : visible.filter {
+            matchesSearch(words, in: $0.title, $0.url.absoluteString)
         }
         let calendar = Calendar.current
         var order: [Date] = []

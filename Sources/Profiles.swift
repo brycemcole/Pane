@@ -4,6 +4,7 @@ import Observation
 import Security
 import SwiftUI
 import WebKit
+import WidgetKit
 
 nonisolated enum ProfileStorage {
     static let originalID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
@@ -332,14 +333,41 @@ final class ProfileManager {
     }
 
     func handleIncoming(_ url: URL) {
-        if locked || browser.isLocked {
+        if url == PaneShared.inboxURL {
+            openSharedLinks()
+        } else if locked || browser.isLocked {
             pendingIncomingURL = url
         } else {
             browser.handleIncoming(url)
         }
     }
 
+    /// Links wait in the shared inbox until the browser they'll open in is unlocked.
+    func openSharedLinks() {
+        guard !locked, !browser.isLocked else { return }
+        for link in PaneShared.takeLinks() { browser.openShared(link) }
+    }
+
+    var widgetFavorites: [WidgetFavorite]? {
+        guard !current.locked, !locked, !browser.settings.appLock else { return nil }
+        return browser.bookmarks.favorites.prefix(4).map { WidgetFavorite(title: $0.title, url: $0.url) }
+    }
+
+    func updateWidget(_ favorites: [WidgetFavorite]?) async {
+        var content = WidgetContent(isHidden: favorites == nil)
+        for var favorite in favorites ?? [] {
+            if let icon = await FaviconCache.load(host: favorite.url.host()?.lowercased() ?? "") {
+                let side = CGSize(width: 96, height: 96)
+                favorite.icon = (icon.preparingThumbnail(of: side) ?? icon).pngData()
+            }
+            content.favorites.append(favorite)
+        }
+        guard !Task.isCancelled, content != PaneShared.widgetContent, PaneShared.setWidgetContent(content) else { return }
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
     func drainPendingURL() {
+        openSharedLinks()
         guard !locked, !browser.isLocked, let url = pendingIncomingURL else { return }
         pendingIncomingURL = nil
         browser.handleIncoming(url)

@@ -19,6 +19,7 @@ struct PageLoadError: Equatable {
     let failingURL: URL?
     let isCertificateError: Bool
     let isOffline: Bool
+    let date = Date.now
 
     var host: String? { failingURL?.host() }
 }
@@ -37,7 +38,18 @@ final class BrowserTab: NSObject, Identifiable {
     var lastAccessed = Date.now
     var isMuted = false
     var loadError: PageLoadError?
-    @ObservationIgnored let webView: WKWebView
+    @ObservationIgnored private let configuration: WKWebViewConfiguration
+    @ObservationIgnored private(set) var loadedWebView: WKWebView?
+    var webView: WKWebView {
+        if let loadedWebView { return loadedWebView }
+        let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds ?? CGRect(x: 0, y: 0, width: 402, height: 874)
+        store?.configurePageInspector(configuration.userContentController)
+        let view = WKWebView(frame: screen, configuration: configuration)
+        // Initial KVO callbacks read webView synchronously.
+        loadedWebView = view
+        configure(view)
+        return view
+    }
     @ObservationIgnored weak var store: BrowserStore?
     @ObservationIgnored weak var opener: BrowserTab?
     @ObservationIgnored private var mainFrameMethod = "GET"
@@ -86,13 +98,14 @@ final class BrowserTab: NSObject, Identifiable {
 
     init(store: BrowserStore, configuration: WKWebViewConfiguration) {
         self.store = store
-        let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds ?? CGRect(x: 0, y: 0, width: 402, height: 874)
-        store.configurePageInspector(configuration.userContentController)
-        webView = WKWebView(frame: screen, configuration: configuration)
+        self.configuration = configuration
         super.init()
+    }
+
+    private func configure(_ webView: WKWebView) {
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = store.settings.swipeNavigation
+        webView.allowsBackForwardNavigationGestures = store?.settings.swipeNavigation ?? true
         #if DEBUG
         webView.isInspectable = true
         #endif
@@ -134,7 +147,7 @@ final class BrowserTab: NSObject, Identifiable {
         return store.tabs.contains(opener)
     }
 
-    var isPrivate: Bool { !webView.configuration.websiteDataStore.isPersistent }
+    var isPrivate: Bool { !configuration.websiteDataStore.isPersistent }
 
     @ObservationIgnored var pendingState: Data?
     @ObservationIgnored private var needsRestore = false
@@ -172,6 +185,11 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     func load(_ url: URL) {
+        load(URLRequest(url: url))
+    }
+
+    func load(_ request: URLRequest) {
+        guard let url = request.url else { return }
         needsRestore = false
         pendingState = nil
         if let prev = securityScopedURL, prev != url {
@@ -187,7 +205,7 @@ final class BrowserTab: NSObject, Identifiable {
             }
             webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         } else {
-            webView.load(URLRequest(url: url))
+            webView.load(request)
         }
     }
 
@@ -210,6 +228,8 @@ final class BrowserTab: NSObject, Identifiable {
     func toggleMute() {
         isMuted.toggle()
         let muted = isMuted
+        store?.showToast(muted ? "Tab muted" : "Tab unmuted")
+        if setPageMuted(muted) { return }
         let js = """
         document.querySelectorAll('video, audio').forEach(el => {
             if (muted) {
@@ -221,7 +241,16 @@ final class BrowserTab: NSObject, Identifiable {
         });
         """
         webView.callAsyncJavaScript(js, arguments: ["muted": muted], in: nil, in: .defaultClient) { _ in }
-        store?.showToast(muted ? "Tab muted" : "Tab unmuted")
+    }
+
+    /// Mutes the whole page, including frames and media added later. WebKit has no public call for
+    /// this, so callers fall back to muting the elements on the page when it's missing.
+    private func setPageMuted(_ muted: Bool) -> Bool {
+        let selector = NSSelectorFromString("_setPageMuted:")
+        guard webView.responds(to: selector), let method = webView.method(for: selector) else { return false }
+        typealias SetMuted = @convention(c) (NSObject, Selector, UInt) -> Void
+        unsafeBitCast(method, to: SetMuted.self)(webView, selector, muted ? 1 : 0)
+        return true
     }
 
     func printPage() {
@@ -709,7 +738,7 @@ extension BrowserTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loadError = nil
         applyElementRules()
-        if isMuted {
+        if isMuted, !setPageMuted(true) {
             webView.callAsyncJavaScript("document.querySelectorAll('video, audio').forEach(el => { el.muted = true; });", arguments: [:], in: nil, in: .defaultClient) { _ in }
         }
         if let store, store.wantsAutoReader(webView.url), !isReaderMode {
@@ -746,12 +775,12 @@ extension BrowserTab: WKNavigationDelegate {
             NSURLErrorSecureConnectionFailed,
         ]
         let isCert = nsError.domain == NSURLErrorDomain && certCodes.contains(nsError.code)
-        let isOffline = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorNotConnectedToInternet
+        let isOffline = nsError.domain == NSURLErrorDomain && [NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed].contains(nsError.code)
         let title: String
         let message: String
         if isOffline {
             title = "You’re Offline"
-            message = "Pane can’t open the page because your iPhone isn’t connected to the internet."
+            message = "Your \(UIDevice.current.model) isn’t connected to the internet. This page will load when you’re back online."
         } else if isCert {
             title = "This Connection Is Not Private"
             message = "The security certificate for \(failingURL?.host() ?? "this website") isn’t trusted."
@@ -921,12 +950,12 @@ extension BrowserTab: WKUIDelegate {
 extension BrowserTab: WKWebExtensionTab {
     func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? { store }
     func indexInWindow(for context: WKWebExtensionContext) -> Int { store?.visibleTabs.firstIndex(of: self) ?? NSNotFound }
-    func webView(for context: WKWebExtensionContext) -> WKWebView? { webView }
-    func title(for context: WKWebExtensionContext) -> String? { webView.title }
-    func url(for context: WKWebExtensionContext) -> URL? { webView.url }
-    func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { !webView.isLoading }
+    func webView(for context: WKWebExtensionContext) -> WKWebView? { loadedWebView }
+    func title(for context: WKWebExtensionContext) -> String? { loadedWebView?.title ?? title }
+    func url(for context: WKWebExtensionContext) -> URL? { loadedWebView?.url ?? url }
+    func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { !isLoading }
     func isSelected(for context: WKWebExtensionContext) -> Bool { store?.activeTab === self }
-    func size(for context: WKWebExtensionContext) -> CGSize { webView.bounds.size }
+    func size(for context: WKWebExtensionContext) -> CGSize { loadedWebView?.bounds.size ?? .zero }
 
     func loadURL(_ url: URL, for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
         load(url)
@@ -934,7 +963,8 @@ extension BrowserTab: WKWebExtensionTab {
     }
 
     func reload(fromOrigin: Bool, for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
-        if fromOrigin { webView.reloadFromOrigin() } else { webView.reload() }
+        if needsRestore { restoreIfNeeded() }
+        else if fromOrigin { webView.reloadFromOrigin() } else { webView.reload() }
         completionHandler(nil)
     }
 

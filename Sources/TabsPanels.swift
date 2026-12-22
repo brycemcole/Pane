@@ -54,35 +54,61 @@ struct TabsView: View {
         return "\(count) \(noun)"
     }
 
-    private var filteredUnpinnedTabs: [BrowserTab] {
-        let base = store.unpinnedVisibleTabs
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter {
-            $0.displayTitle.lowercased().contains(q)
-                || ($0.url?.absoluteString.lowercased().contains(q) ?? false)
+    private func filtered(_ tabs: [BrowserTab]) -> [BrowserTab] {
+        let words = searchQuery.searchWords
+        guard !words.isEmpty else { return tabs }
+        return tabs.filter { matchesSearch(words, in: $0.displayTitle, $0.url?.absoluteString ?? "") }
+    }
+
+    private var otherGroupMatches: [(id: UUID?, name: String, tabs: [BrowserTab])] {
+        guard !store.privateMode, !searchQuery.searchWords.isEmpty else { return [] }
+        let groups = [(id: UUID?.none, name: "Tabs")] + store.tabGroups.map { (id: Optional($0.id), name: $0.name) }
+        return groups.compactMap { group in
+            guard group.id != store.activeGroupID else { return nil }
+            let matches = filtered(store.tabs(inGroup: group.id))
+            return matches.isEmpty ? nil : (group.id, group.name, matches)
         }
     }
 
-    private var filteredPinnedTabs: [BrowserTab] {
-        let base = store.pinnedVisibleTabs
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter {
-            $0.displayTitle.lowercased().contains(q)
-                || ($0.url?.absoluteString.lowercased().contains(q) ?? false)
+    private func grid(columns: Int, tabs: [BrowserTab], inOtherGroup: Bool = false) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
+            ForEach(tabs) { tab in
+                TabCard(
+                    tab: tab,
+                    active: tab === store.activeTab,
+                    canPin: !store.privateMode,
+                    canCloseOthers: !inOtherGroup && store.unpinnedVisibleTabs.count > 1,
+                    trackFrames: presenting && !inOtherGroup,
+                    groups: store.tabGroups,
+                    select: { selectWithoutSlide { store.select(tab) } },
+                    close: { withAnimation(reduceMotion ? .default : .spring(duration: 0.3, bounce: 0.08)) { _ = store.close(tab) } },
+                    onPin: { store.togglePin(tab) },
+                    onDuplicate: { store.duplicate(tab) },
+                    onCloseOthers: { confirmCloseOthersTab = tab },
+                    onMoveToGroup: { store.move(tab, toGroup: $0) },
+                    onNewGroup: {
+                        movingTabToNewGroup = tab
+                        newGroupName = ""
+                        showingNewGroup = true
+                    }
+                )
+                .modifier(TabCardReveal(overview: tab === store.activeTab ? overview : 1))
+                .id(tab.id)
+            }
         }
     }
 
     var body: some View {
-        let unpinned = filteredUnpinnedTabs
-        let pinned = filteredPinnedTabs
+        let unpinned = filtered(store.unpinnedVisibleTabs)
+        let otherGroups = otherGroupMatches
+        let searchable = store.privateMode ? store.visibleTabs.count : store.tabs.count { !$0.isPrivate }
+        let pinned = filtered(store.pinnedVisibleTabs)
         let single = unpinned.count == 1 && pinned.isEmpty && searchQuery.isEmpty
         let columns = single ? 1 : (horizontalSizeClass == .regular ? 3 : 2)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if store.visibleTabs.count > 1 || !searchQuery.isEmpty {
+                    if searchable > 1 || !searchQuery.isEmpty {
                         HStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .foregroundStyle(.secondary)
@@ -124,7 +150,7 @@ struct TabsView: View {
                                         select: { selectWithoutSlide { store.select(tab) } },
                                         unpin: { store.togglePin(tab) },
                                         duplicate: { store.duplicate(tab) },
-                                        close: { withAnimation(reduceMotion ? .default : .spring(duration: 0.3, bounce: 0.08)) { store.close(tab) } }
+                                        close: { withAnimation(reduceMotion ? .default : .spring(duration: 0.3, bounce: 0.08)) { _ = store.close(tab) } }
                                     )
                                     .id(tab.id)
                                 }
@@ -134,44 +160,33 @@ struct TabsView: View {
                     }
 
                     if !unpinned.isEmpty {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
-                            ForEach(unpinned) { tab in
-                                TabCard(
-                                    tab: tab,
-                                    active: tab === store.activeTab,
-                                    canPin: !store.privateMode,
-                                    canCloseOthers: store.unpinnedVisibleTabs.count > 1,
-                                    trackFrames: presenting,
-                                    groups: store.tabGroups,
-                                    select: { selectWithoutSlide { store.select(tab) } },
-                                    close: { withAnimation(reduceMotion ? .default : .spring(duration: 0.3, bounce: 0.08)) { store.close(tab) } },
-                                    onPin: { store.togglePin(tab) },
-                                    onDuplicate: { store.duplicate(tab) },
-                                    onCloseOthers: { confirmCloseOthersTab = tab },
-                                    onMoveToGroup: { store.move(tab, toGroup: $0) },
-                                    onNewGroup: {
-                                        movingTabToNewGroup = tab
-                                        newGroupName = ""
-                                        showingNewGroup = true
-                                    }
-                                )
-                                .modifier(TabCardReveal(overview: tab === store.activeTab ? overview : 1))
-                                .id(tab.id)
-                            }
-                        }
+                        grid(columns: columns, tabs: unpinned)
                         .frame(maxWidth: single ? (verticalSizeClass == .compact ? 320 : 270) : (horizontalSizeClass == .regular ? 1040 : .infinity))
                         .padding(.horizontal, 16)
                         .frame(maxWidth: .infinity)
-                    } else if !searchQuery.isEmpty && pinned.isEmpty {
+                    } else if !searchQuery.isEmpty && pinned.isEmpty && otherGroups.isEmpty {
                         ContentUnavailableView.search(text: searchQuery)
                             .padding(.top, 48)
+                    }
+
+                    ForEach(otherGroups, id: \.id) { group in
+                        Text(group.name)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                        grid(columns: horizontalSizeClass == .regular ? 3 : 2, tabs: group.tabs, inOtherGroup: true)
+                            .frame(maxWidth: horizontalSizeClass == .regular ? 1040 : .infinity)
+                            .padding(.horizontal, 16)
+                            .frame(maxWidth: .infinity)
                     }
                 }
                 .padding(.vertical, 12)
             }
             .background(Color(.systemBackground))
-            .onChange(of: presenting ? nil : store.activeTab?.id, initial: true) { _, id in
-                if store.visibleTabs.count > 4, let id { proxy.scrollTo(id, anchor: .center) }
+            .onAppear {
+                guard let id = store.activeTab?.id else { return }
+                proxy.scrollTo(id, anchor: .center)
             }
             .onChange(of: store.activeGroupID) { _, _ in
                 if store.visibleTabs.count > 4, let id = store.activeTab?.id { proxy.scrollTo(id, anchor: .center) }
@@ -377,9 +392,13 @@ struct TabsView: View {
         GlassEffectContainer(spacing: 10) {
             HStack {
                 Menu {
-                    ForEach(Array(store.recentlyClosed.enumerated().reversed()), id: \.offset) { index, url in
-                        Button(closedTabTitle(url)) {
-                            selectWithoutSlide { store.reopenClosedTab(at: index) }
+                    ForEach(store.recentlyClosed.reversed()) { closed in
+                        Button {
+                            selectWithoutSlide { store.reopenClosedTab(closed) }
+                        } label: {
+                            let address = closedTabAddress(closed.tab.url)
+                            Text(closed.tab.title.isEmpty ? address : closed.tab.title)
+                            if !closed.tab.title.isEmpty { Text(address) }
                         }
                     }
                 } label: {
@@ -537,7 +556,7 @@ struct TabsView: View {
         .accessibilityLabel("Users, current user \(profiles.current.name)")
     }
 
-    private func closedTabTitle(_ url: URL) -> String {
+    private func closedTabAddress(_ url: URL) -> String {
         let host = url.host ?? url.absoluteString
         let path = url.path == "/" ? "" : url.path
         return host + path

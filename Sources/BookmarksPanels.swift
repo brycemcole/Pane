@@ -12,16 +12,13 @@ struct StartPage: View {
         Task { if await store.bookmarks.unlock(folder) { shownFolder = folder } }
     }
 
-    private var favoriteHosts: Set<String> {
-        Set(store.bookmarks.favorites.compactMap {
-            guard let host = $0.url.host()?.lowercased() else { return nil }
-            return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        })
+    private var favoriteSites: Set<String> {
+        Set(store.bookmarks.favorites.compactMap { HistoryStore.siteKey($0.url) })
     }
 
     private var frequentlyVisited: [HistoryEntry] {
         guard !store.privateMode, store.settings.showFrequentlyVisited else { return [] }
-        return store.history.frequentlyVisited(limit: 8, excludingHosts: favoriteHosts)
+        return store.history.frequentlyVisited(limit: 8, excludingSites: favoriteSites)
     }
 
     private var unreadReadingList: [ReadingListItem] {
@@ -42,6 +39,16 @@ struct StartPage: View {
         }
     }
 
+    @ViewBuilder
+    private func favoriteGrid<Content: View>(columns: Int, compact: Bool, @ViewBuilder content: () -> Content) -> some View {
+        if compact {
+            let column = GridItem(.flexible(), spacing: 12, alignment: .top)
+            LazyVGrid(columns: Array(repeating: column, count: columns), spacing: 12, content: content)
+        } else {
+            TileFlow(spacing: 12, maxColumns: columns) { content() }
+        }
+    }
+
     var body: some View {
         let favoriteFolders = store.bookmarks.folders(favorite: true)
         let favorites = store.bookmarks.favorites.filter { store.privateMode || $0.feed == nil }
@@ -53,11 +60,11 @@ struct StartPage: View {
                         store.requestedSheet = .favorites
                     }
                     if favorites.isEmpty && favoriteFolders.isEmpty {
-                        Text("Tap Save in the More menu on any page to add a favorite here.")
+                        Text("Tap Favorite in the More menu on any page to add a favorite here.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        TileFlow(spacing: 12, maxColumns: flowColumns) {
+                        favoriteGrid(columns: flowColumns, compact: favorites.count + favoriteFolders.count > 24 && favorites.allSatisfy { $0.tile == .compact }) {
                             ForEach(favoriteFolders) { folder in
                                 Button { openFolder(folder) } label: {
                                     VStack(spacing: 7) {
@@ -100,7 +107,7 @@ struct StartPage: View {
                             ForEach(frequent) { entry in
                                 Button { open(entry.url) } label: {
                                     let host = entry.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 }
-                                    SiteTile(url: entry.url, name: host ?? entry.title, cachedOnly: store.privateMode)
+                                    SiteTile(url: entry.url, name: entry.url.port == nil ? host ?? entry.title : entry.title, cachedOnly: store.privateMode)
                                 }
                                 .buttonStyle(TilePressStyle())
                                 .tileSpan(1)
@@ -111,11 +118,7 @@ struct StartPage: View {
                                     } label: { Label("Add to Favorites", systemImage: "star") }
                                     Button { store.newTab(url: entry.url) } label: { Label("Open in New Tab", systemImage: "plus.square.on.square") }
                                     Button(role: .destructive) {
-                                        if let host = entry.url.host() {
-                                            store.history.removeAll(forHost: host)
-                                        } else {
-                                            store.history.remove(entry)
-                                        }
+                                        store.history.removeAll(forSiteOf: entry.url)
                                     } label: { Label("Remove", systemImage: "trash") }
                                 }
                             }

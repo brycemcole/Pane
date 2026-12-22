@@ -15,6 +15,14 @@ extension BrowserStore {
         var tabs: [SavedTab]
         var active: Int
         var activeGroupID: UUID?
+        var closed: [ClosedTab]?
+    }
+
+    nonisolated struct ClosedTab: Codable, Identifiable, Sendable {
+        var id = UUID()
+        var tab: SavedTab
+        var index: Int
+        var closedAt = Date.now
     }
 
     nonisolated struct SessionData: Codable, Sendable {
@@ -59,6 +67,18 @@ extension BrowserStore {
         }
     }
 
+    func savedTab(for tab: BrowserTab, url: URL) -> SavedTab {
+        SavedTab(
+            url: url,
+            title: tab.title,
+            state: tab.sessionState,
+            previewID: tab.previewID,
+            isPinned: tab.isPinned ? true : nil,
+            groupID: tab.groupID,
+            lastAccessed: tab.lastAccessed
+        )
+    }
+
     func saveSession() {
         let url = sessionURL
         let directory = previewDirectory
@@ -76,17 +96,10 @@ extension BrowserStore {
             guard let url = tab.url, !ExtensionManager.isExtensionURL(url) else { continue }
             if tab === activeTab { active = saved.count }
             if groupFallback == nil && tab.groupID == activeGroupID { groupFallback = saved.count }
-            saved.append(SavedTab(
-                url: url,
-                title: tab.title,
-                state: tab.sessionState,
-                previewID: tab.previewID,
-                isPinned: tab.isPinned ? true : nil,
-                groupID: tab.groupID,
-                lastAccessed: tab.lastAccessed
-            ))
+            saved.append(savedTab(for: tab, url: url))
         }
-        let session = SavedSession(tabs: saved, active: active ?? groupFallback ?? 0, activeGroupID: activeGroupID)
+        let closed = settings.saveHistory ? recentlyClosed.filter { !bookmarks.isProtected($0.tab.url) } : []
+        let session = SavedSession(tabs: saved, active: active ?? groupFallback ?? 0, activeGroupID: activeGroupID, closed: closed)
         let versioned = SessionData(version: SessionData.currentVersion, session: session)
         Self.sessionQueue.async {
             if let data = try? JSONEncoder().encode(versioned) {
@@ -122,6 +135,7 @@ extension BrowserStore {
         } else {
             session = try? JSONDecoder().decode(SavedSession.self, from: data)
         }
+        if settings.saveHistory { setRestoredClosedTabs(session?.closed ?? []) }
         guard let session, !session.tabs.isEmpty else { return false }
         let validGroupIDs = Set(tabGroups.map(\.id))
         for saved in session.tabs {

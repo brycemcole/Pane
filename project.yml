@@ -20,6 +20,11 @@ targets:
         excludes:
           - BrowserTabs.icon
           - PaneGlass.icon
+      - path: Shared
+    dependencies:
+      - target: PaneShare
+      - target: OpenInPane
+      - target: PaneWidget
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane
@@ -38,9 +43,13 @@ targets:
         UISupportsDocumentBrowser: false
         NSFaceIDUsageDescription: Pane uses Face ID to lock your browsing when you turn on Require Face ID.
         NSPhotoLibraryAddUsageDescription: Pane saves the photos and videos you choose to your library.
-        NSCameraUsageDescription: Pane lets websites you allow use your camera.
+        NSCameraUsageDescription: Take a photo for image search or let approved websites use your camera.
         NSMicrophoneUsageDescription: Pane lets websites you allow use your microphone.
         NSLocationWhenInUseUsageDescription: Pane lets websites you allow use your location.
+        NSLocalNetworkUsageDescription: Pane opens websites hosted by devices on your network.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoadsInWebContent: true
+          NSAllowsLocalNetworking: true
         UIApplicationSupportsIndirectInputEvents: true
         UIBackgroundModes: [audio]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
@@ -49,11 +58,84 @@ targets:
           - CFBundleURLName: com.bryce.pane.web
             CFBundleTypeRole: Viewer
             CFBundleURLSchemes: [http, https]
+          - CFBundleURLName: com.bryce.pane.app
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes: [pane]
         CFBundleDocumentTypes:
           - CFBundleTypeName: HTML Document
             LSItemContentTypes: [public.html, public.xhtml]
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
+  PaneShare:
+    type: app-extension
+    platform: iOS
+    sources: [ShareExtension, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane.share
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/Share.entitlements
+        SKIP_INSTALL: YES
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Pane
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+  OpenInPane:
+    type: app-extension
+    platform: iOS
+    sources: [ShareExtension/ShareViewController.swift, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane.open
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) OPEN_IN_PANE"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/Share.entitlements
+        SKIP_INSTALL: YES
+    info:
+      path: OpenInPane/Info.plist
+      properties:
+        CFBundleDisplayName: Open in Pane
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.ui-services
+          NSExtensionPrincipalClass: ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+  PaneWidget:
+    type: app-extension
+    platform: iOS
+    sources: [Widget, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.pane.widget
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_ENTITLEMENTS: Widget/Widget.entitlements
+        SKIP_INSTALL: YES
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Pane
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
   PaneTests:
     type: bundle.unit-test
     platform: iOS

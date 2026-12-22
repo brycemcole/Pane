@@ -99,10 +99,9 @@ final class HistoryStore {
         scheduleSave()
     }
 
-    func removeAll(forHost host: String) {
-        let target = Self.normalizedHost(host)
-        guard !target.isEmpty else { return }
-        entries.removeAll { Self.normalizedHost($0.url.host() ?? "") == target }
+    func removeAll(forSiteOf url: URL) {
+        guard let target = Self.siteKey(url) else { return }
+        entries.removeAll { Self.siteKey($0.url) == target }
         scheduleSave()
     }
 
@@ -122,18 +121,18 @@ final class HistoryStore {
         return result
     }
 
-    func frequentlyVisited(limit: Int, excludingHosts: Set<String> = []) -> [HistoryEntry] {
+    func frequentlyVisited(limit: Int, excludingSites: Set<String> = []) -> [HistoryEntry] {
         var counts: [String: Int] = [:]
         var representative: [String: HistoryEntry] = [:]
         for entry in entries where !isHidden(entry.url) {
-            guard let rawHost = entry.url.host()?.lowercased(), !rawHost.isEmpty else { continue }
-            let normalized = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
-            if excludingHosts.contains(normalized) { continue }
+            guard let rawHost = entry.url.host()?.lowercased(), let normalized = Self.siteKey(entry.url) else { continue }
+            if excludingSites.contains(normalized) { continue }
             counts[normalized, default: 0] += 1
             if representative[normalized] == nil {
                 var rootURL = URLComponents()
                 rootURL.scheme = entry.url.scheme ?? "https"
                 rootURL.host = rawHost
+                rootURL.port = entry.url.port
                 let cleanTitle = entry.title.isEmpty ? normalized : entry.title
                 representative[normalized] = HistoryEntry(
                     id: entry.id,
@@ -164,6 +163,12 @@ final class HistoryStore {
         return nil
     }
 
+    /// Host plus any port, since each port on a home server is its own site.
+    static func siteKey(_ url: URL) -> String? {
+        guard let host = url.host(), !host.isEmpty else { return nil }
+        return normalizedHost(host) + (url.port.map { ":\($0)" } ?? "")
+    }
+
     private static func normalizedHost(_ host: String) -> String {
         let lower = host.lowercased()
         return lower.hasPrefix("www.") ? String(lower.dropFirst(4)) : lower
@@ -171,9 +176,10 @@ final class HistoryStore {
 
     func search(_ query: String, limit: Int) -> [HistoryEntry] {
         let q = query.lowercased()
+        let words = query.searchWords
         var visits: [URL: Int] = [:]
         var latest: [URL: HistoryEntry] = [:]
-        for entry in entries where !isHidden(entry.url) && (entry.title.lowercased().contains(q) || entry.url.absoluteString.lowercased().contains(q)) {
+        for entry in entries where matchesSearch(words, in: entry.title, entry.url.absoluteString) && !isHidden(entry.url) {
             visits[entry.url, default: 0] += 1
             if latest[entry.url] == nil { latest[entry.url] = entry }
         }
@@ -195,10 +201,11 @@ final class HistoryStore {
         func countHost(of url: URL) {
             guard let host = url.host()?.lowercased() else { return }
             let labels = host.split(separator: ".")
+            let port = url.port.map { ":\($0)" } ?? ""
             for start in 0..<max(1, labels.count - 1) {
                 let candidate = labels[start...].joined(separator: ".")
                 if start > 0 && candidate.split(separator: ".").count < 2 { continue }
-                counts[candidate, default: 0] += start == 0 ? 2 : 1
+                counts[candidate + port, default: 0] += start == 0 ? 2 : 1
             }
         }
         for entry in entries where !isHidden(entry.url) { countHost(of: entry.url) }
