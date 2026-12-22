@@ -187,14 +187,12 @@ extension BrowserStore {
     }
 }
 
-final class MenuAnchorButton: UIButton {
-    var onDisplay: (() -> Void)?
+private final class MenuAnchorButton: UIButton {
     var onEnd: (() -> Void)?
     private(set) var menuDidDisplay = false
 
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
         menuDidDisplay = true
-        onDisplay?()
         super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
     }
 

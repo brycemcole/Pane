@@ -189,6 +189,8 @@ struct BrowserView: View {
     @GestureState private var pillGestureActive = false
     @GestureState private var barGestureActive = false
     @FocusState private var fieldFocused: Bool
+    @State private var searchImage: SearchImage?
+    @State private var confirmImageSearch = false
 
     var body: some View {
         @Bindable var extensions = store.extensions
@@ -215,7 +217,7 @@ struct BrowserView: View {
                     if !editing && !pageKeyboardVisible { stableBottomSafeArea = newBottom }
                 }
         }
-        .allowsHitTesting(sheet == nil && !morePresented)
+        .allowsHitTesting(sheet == nil)
         .userActivity(NSUserActivityTypeBrowsingWeb, isActive: handoffURL != nil) { activity in
             guard let url = handoffURL else { return }
             activity.webpageURL = url
@@ -504,7 +506,7 @@ struct BrowserView: View {
         ZStack {
             pageStack(pageInsets: pageInsets)
                 .ignoresSafeArea(.keyboard, edges: .bottom)
-                .allowsHitTesting(!editing)
+                .allowsHitTesting(!editing && !morePresented)
                 .modifier(PageLiftModifier(motion: switcherMotion, tab: tab, reduceMotion: reduceMotion))
                 .ignoresSafeArea()
 
@@ -1140,25 +1142,65 @@ struct BrowserView: View {
     }
 
     private var completion: String? {
-        guard editing, !store.privateMode, !suppressCompletion, query != initialQuery else { return nil }
+        guard searchImage == nil, editing, !store.privateMode, !suppressCompletion, query != initialQuery else { return nil }
         return store.history.completion(for: query, extra: store.bookmarks.searchable.map(\.url))
     }
 
     private var addressField: some View {
-        HStack(spacing: 8) {
-            ImageSearchControls(showCamera: query.isEmpty) { request in
+        ImageSearchControls { image in
+            if query == initialQuery { query = "" }
+            searchImage = image
+            remoteSuggestions = []
+            fieldFocused = true
+        } content: { takePhoto in
+            searchField(takePhoto: takePhoto)
+        }
+        .alert("Search with Google Lens?", isPresented: $confirmImageSearch, presenting: searchImage) { image in
+            Button("Search") {
+                let request = image.request(for: query)
                 endEditing()
                 store.newTab().load(request)
             }
-            TextField(store.privateMode ? "Private Search" : "Search or enter website", text: $query, selection: $selection)
+            Button("Cancel", role: .cancel) { fieldFocused = true }
+        } message: { _ in
+            Text("Google will receive your image and any text you enter.")
+        }
+    }
+
+    private func searchField(takePhoto: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            if let searchImage {
+                Button { self.searchImage = nil } label: {
+                    Image(uiImage: searchImage.thumbnail)
+                        .resizable().scaledToFill()
+                        .frame(width: 32, height: 32)
+                        .clipShape(.rect(cornerRadius: 8))
+                        .overlay(alignment: .topTrailing) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption.bold())
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .black)
+                                .offset(x: 4, y: -4)
+                        }
+                        .frame(width: 44, height: 44).contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, -12)
+                .accessibilityLabel("Remove Image")
+            }
+            TextField(searchImage != nil ? "Add text" : (store.privateMode ? "Private Search" : "Search or enter website"), text: $query, selection: $selection)
                 .font(.body)
                 .focused($fieldFocused)
                 .accessibilityIdentifier("addressField")
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.webSearch)
-                .submitLabel(.go)
+                .submitLabel(searchImage == nil ? .go : .search)
                 .onSubmit {
+                    if searchImage != nil {
+                        confirmImageSearch = true
+                        return
+                    }
                     store.open(query + (completion ?? ""))
                     endEditing()
                 }
@@ -1177,7 +1219,19 @@ struct BrowserView: View {
                     }
                 }
                 .clipped()
-            if !query.isEmpty {
+            if searchImage != nil || query.isEmpty {
+                Button {
+                    if searchImage != nil { confirmImageSearch = true } else { takePhoto() }
+                } label: {
+                    Image(systemName: searchImage == nil ? "camera" : "arrow.up.circle.fill")
+                        .font(searchImage == nil ? .body : .title)
+                        .foregroundStyle(searchImage == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+                        .frame(width: 44, height: 44).contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, -12)
+                .accessibilityLabel(searchImage == nil ? "Take Photo for Image Search" : "Search with Google Lens")
+            } else {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -1311,7 +1365,7 @@ struct BrowserView: View {
         let showAsk = tab?.canAsk == true && (query == initialQuery || query.isEmpty)
         let panelMaxHeight = min(400, max(96, availableHeight - (availableHeight < 520 ? 275 : 440)))
         let edge: Edge = store.settings.tabBarStyle == .top ? .top : .bottom
-        if showAsk || !rows.isEmpty {
+        if searchImage == nil && (showAsk || !rows.isEmpty) {
             ScrollView {
                 VStack(spacing: 0) {
                     if showAsk {
@@ -1433,7 +1487,7 @@ struct BrowserView: View {
     @discardableResult
     private func applyCachedSuggestions() -> (items: [SearchCompletion], shouldFetch: Bool) {
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard editing, store.settings.searchSuggestions, !q.isEmpty, query != initialQuery, !q.contains("://") else {
+        guard searchImage == nil, editing, store.settings.searchSuggestions, !q.isEmpty, query != initialQuery, !q.contains("://") else {
             remoteSuggestions = []
             return ([], false)
         }
@@ -1450,7 +1504,7 @@ struct BrowserView: View {
         let engine = store.settings.searchEngine
         let privateMode = store.privateMode
         let results = await store.suggestionCache.fetch(query: q, engine: engine, privateMode: privateMode)
-        guard !Task.isCancelled, editing, query.trimmingCharacters(in: .whitespaces) == q else { return }
+        guard !Task.isCancelled, searchImage == nil, editing, query.trimmingCharacters(in: .whitespaces) == q else { return }
         if !results.isEmpty || cached.items.isEmpty {
             remoteSuggestions = results
         }
@@ -1608,6 +1662,8 @@ struct BrowserView: View {
     }
 
     private func endEditing() {
+        searchImage = nil
+        confirmImageSearch = false
         fieldFocused = false
         editing = false
         pageKeyboardVisible = false
@@ -2431,125 +2487,91 @@ private struct BrowserMoreMenu: View {
 
     private var tab: BrowserTab? { store.activeTab }
 
+    @ScaledMetric private var rowHeight: CGFloat = 48
+    @State private var contentHeight: CGFloat = 0
+
     var body: some View {
-        let menu = Menu {
-            if let tab, let url = tab.url {
-                PageQuickActions(tab: tab, url: url)
-            }
-            Section {
-                Button(action: onNewTab) { Label(store.privateMode ? "New Private Tab" : "New Tab", systemImage: "plus") }
-                Button(action: onOpenSwitcher) {
-                    Label("Show All Tabs (\(store.visibleTabs.count))", systemImage: "square.on.square")
-                }
-                Toggle(isOn: Binding(get: { store.privateMode }, set: { on in withAnimation(.smooth) { store.setPrivateMode(on) } })) {
-                    Label("Private Browsing", systemImage: "hand.raised")
-                }
-            }
-            Section {
-                Button { onOpenSheet(.library) } label: { Label("Library", systemImage: "books.vertical") }
-                if store.downloads.runningCount > 0 {
-                    Button { onOpenSheet(.downloads) } label: {
-                        Label("Downloads (\(store.downloads.runningCount))", systemImage: "arrow.down.circle")
-                    }
-                }
-            }
-            if let tab, tab.url != nil {
-                Section {
-                    Button {
-                        tab.stopInspecting()
-                        tab.findOnPage()
-                    } label: { Label("Find on Page", systemImage: "text.magnifyingglass") }
-                    Button { onOpenSheet(.pageMenu) } label: { Label("Page Options", systemImage: "slider.horizontal.3") }
-                }
-            }
-            if !store.extensions.enabled.isEmpty {
-                Section {
-                    ExtensionActions()
-                }
-            }
-            Section {
-                Button { onOpenSheet(.settings) } label: { Label("Settings", systemImage: "gearshape") }
-            }
-        } label: {
+        let button = Button { morePresented = true } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 17, weight: .semibold))
                 .frame(width: 48, height: 48)
-                .contentShape(.circle)
+                .contentShape(.rect)
         }
-        .menuOrder(.fixed)
         .buttonStyle(.plain)
         .accessibilityLabel("More")
+        .popover(isPresented: $morePresented, arrowEdge: .bottom) {
+            menuContent
+                .presentationCompactAdaptation(.popover)
+                .presentationBackgroundInteraction(.disabled)
+        }
 
-        Group {
-            if tab?.url == nil {
-                StartPageMenuButton(presented: $morePresented, menu: startPageMenu)
-                    .frame(width: 48, height: 48)
-            } else {
-                menu
+        if isCircleGlass {
+            button
+                .glassEffect(.regular.interactive(), in: .circle)
+                .anchorPreference(key: DownloadDotAnchorKey.self, value: .bounds) { store.downloads.runningCount > 0 ? $0 : nil }
+        } else {
+            button
+        }
+    }
+
+    private var menuContent: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    if let tab, let url = tab.url {
+                        PageQuickActions(tab: tab, url: url, presented: $morePresented)
+                            .frame(minHeight: rowHeight)
+                        Divider()
+                    }
+                    row(store.privateMode ? "New Private Tab" : "New Tab", "plus", action: onNewTab)
+                    row("Show All Tabs (\(store.visibleTabs.count))", "square.on.square", action: onOpenSwitcher)
+                    row("Private Browsing", store.privateMode ? "hand.raised.fill" : "hand.raised") {
+                        withAnimation(.smooth) { store.setPrivateMode(!store.privateMode) }
+                    }
+                    .accessibilityValue(store.privateMode ? "On" : "Off")
+                    Divider()
+                    row("Library", "books.vertical") { onOpenSheet(.library) }
+                    if store.downloads.runningCount > 0 {
+                        row("Downloads (\(store.downloads.runningCount))", "arrow.down.circle") { onOpenSheet(.downloads) }
+                    }
+                    if let tab, tab.url != nil {
+                        Divider()
+                        row("Find on Page", "text.magnifyingglass") {
+                            tab.stopInspecting()
+                            tab.findOnPage()
+                        }
+                        row("Page Options", "slider.horizontal.3") { onOpenSheet(.pageMenu) }
+                    }
+                    if !store.extensions.enabled.isEmpty {
+                        Divider()
+                        ExtensionActions(presented: $morePresented, rowHeight: rowHeight)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealHeight: contentHeight > 0 ? contentHeight : rowHeight * 6, maxHeight: contentHeight > 0 ? contentHeight : nil)
+            Divider()
+            row("Settings", "gearshape") { onOpenSheet(.settings) }
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .glassEffect(isCircleGlass ? .regular.interactive() : .identity, in: .circle)
-        .anchorPreference(key: DownloadDotAnchorKey.self, value: .bounds) {
-            isCircleGlass && store.downloads.runningCount > 0 ? $0 : nil
-        }
+        .buttonStyle(.plain)
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .frame(width: 290)
+        .scrollEdgeEffectStyle(.soft, for: .all)
     }
 
-    private var startPageMenu: UIMenu {
-        func action(_ title: String, _ icon: String, perform: @escaping () -> Void) -> UIAction {
-            UIAction(title: title, image: UIImage(systemName: icon)) { _ in perform() }
+    private func row(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            morePresented = false
+            action()
+        } label: {
+            Label(title, systemImage: icon)
+                .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+                .contentShape(.rect)
         }
-        let privacy = action("Private Browsing", "hand.raised") {
-            withAnimation(.smooth) { store.setPrivateMode(!store.privateMode) }
-        }
-        privacy.state = store.privateMode ? .on : .off
-        var sections = [
-            UIMenu(options: .displayInline, children: [
-                action(store.privateMode ? "New Private Tab" : "New Tab", "plus", perform: onNewTab),
-                action("Show All Tabs (\(store.visibleTabs.count))", "square.on.square", perform: onOpenSwitcher),
-                privacy
-            ])
-        ]
-        var library = [action("Library", "books.vertical") { onOpenSheet(.library) }]
-        if store.downloads.runningCount > 0 {
-            library.append(action("Downloads (\(store.downloads.runningCount))", "arrow.down.circle") { onOpenSheet(.downloads) })
-        }
-        sections.append(UIMenu(options: .displayInline, children: library))
-        let extensions = store.extensions.enabled.map { item in
-            let icon = store.extensions.action(for: item)?.icon(for: CGSize(width: 24, height: 24)) ?? item.icon
-            return UIAction(title: item.name, image: icon ?? UIImage(systemName: "puzzlepiece.extension")) { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { store.extensions.performAction(item) }
-            }
-        }
-        if !extensions.isEmpty { sections.append(UIMenu(options: .displayInline, children: extensions)) }
-        sections.append(UIMenu(options: .displayInline, children: [
-            action("Settings", "gearshape") { onOpenSheet(.settings) }
-        ]))
-        return UIMenu(children: sections)
-    }
-}
-
-private struct StartPageMenuButton: UIViewRepresentable {
-    @Binding var presented: Bool
-    let menu: UIMenu
-
-    func makeUIView(context: Context) -> MenuAnchorButton {
-        let button = MenuAnchorButton(type: .system)
-        button.setImage(UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)), for: .normal)
-        button.tintColor = .label
-        button.accessibilityLabel = "More"
-        button.showsMenuAsPrimaryAction = true
-        button.preferredMenuElementOrder = .fixed
-        return button
-    }
-
-    func updateUIView(_ button: MenuAnchorButton, context: Context) {
-        if !presented { button.menu = menu }
-        button.onDisplay = { presented = true }
-        button.onEnd = { presented = false }
-    }
-
-    static func dismantleUIView(_ button: MenuAnchorButton, coordinator: ()) {
-        button.onEnd?()
     }
 }
 
@@ -2557,25 +2579,31 @@ private struct PageQuickActions: View {
     @Environment(BrowserStore.self) private var store
     let tab: BrowserTab
     let url: URL
+    @Binding var presented: Bool
 
     var body: some View {
         let bookmarked = store.bookmarks.isBookmarked(url)
         let favorite = store.bookmarks.isFavorite(url)
         let inReadingList = store.readingList.contains(url)
-        ControlGroup {
+        HStack(spacing: 0) {
             Button {
+                presented = false
                 store.bookmarks.toggleBookmark(title: tab.title, url: url)
                 store.showToast(bookmarked ? "Removed Bookmark" : "Bookmarked")
             } label: {
                 Label(bookmarked ? "Bookmarked" : "Bookmark", systemImage: bookmarked ? "bookmark.fill" : "bookmark")
             }
+            Spacer(minLength: 0)
             Button {
+                presented = false
                 store.bookmarks.toggleFavorite(title: tab.title, url: url)
                 store.showToast(favorite ? "Removed from Favorites" : "Added to Favorites")
             } label: {
                 Label(favorite ? "Favorited" : "Favorite", systemImage: favorite ? "star.fill" : "star")
             }
+            Spacer(minLength: 0)
             Button {
+                presented = false
                 if inReadingList {
                     store.readingList.remove(url: url)
                     store.showToast("Removed from Reading List")
@@ -2585,28 +2613,39 @@ private struct PageQuickActions: View {
             } label: {
                 Label(inReadingList ? "In Reading List" : "Read Later", systemImage: "eyeglasses")
             }
+            Spacer(minLength: 0)
             ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
         }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 8)
+        .controlSize(.large)
+        .frame(maxWidth: .infinity)
     }
 }
 
 private struct ExtensionActions: View {
+    @Binding var presented: Bool
+    let rowHeight: CGFloat
     @Environment(BrowserStore.self) private var store
 
     var body: some View {
         ForEach(store.extensions.enabled) { item in
             Button {
+                presented = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { store.extensions.performAction(item) }
             } label: {
                 Label {
                     Text(item.name)
                 } icon: {
                     if let icon = store.extensions.action(for: item)?.icon(for: CGSize(width: 24, height: 24)) ?? item.icon {
-                        Image(uiImage: icon)
+                        Image(uiImage: icon).resizable().scaledToFit().frame(width: 22, height: 22)
                     } else {
                         Image(systemName: "puzzlepiece.extension")
                     }
                 }
+                .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+                .contentShape(.rect)
             }
         }
     }
@@ -2627,44 +2666,39 @@ private struct DownloadDot: View {
     }
 }
 
-private struct ImageSearchControls: View {
-    let showCamera: Bool
-    let search: (URLRequest) -> Void
+private struct ImageSearchControls<Content: View>: View {
+    let attach: (SearchImage) -> Void
+    let content: (@escaping () -> Void) -> Content
     @State private var camera = false
     @State private var photos = false
     @State private var files = false
     @State private var photo: PhotosPickerItem?
-    @State private var upload: URLRequest?
     @State private var failed = false
     @State private var busy = false
     @State private var cameraUnavailable = false
+    @State private var preparation: Task<Void, Never>?
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 7) {
             Menu {
-                Section("Search with Google Lens") {
+                Section("Add to Google Lens") {
                     Button("Camera", systemImage: "camera", action: takePhoto)
                     Button("Photos", systemImage: "photo.on.rectangle") { photos = true }
                     Button("Files", systemImage: "folder") { files = true }
                 }
             } label: {
                 Group {
-                    if busy { ProgressView() } else { Image(systemName: "plus") }
+                    if busy { ProgressView() } else { Image(systemName: "plus").font(.title3) }
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(.rect)
+                .frame(width: 48, height: 48).contentShape(.circle)
             }
-            .accessibilityLabel("Search by Image")
-            if showCamera {
-                Button(action: takePhoto) {
-                    Image(systemName: "camera").frame(width: 44, height: 44).contentShape(.rect)
-                }
-                .accessibilityLabel("Take Photo for Image Search")
-            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .accessibilityLabel("Add Image")
+            content(takePhoto)
         }
-        .buttonStyle(.plain)
         .disabled(busy)
-        .padding(.horizontal, -10)
+        .onDisappear { preparation?.cancel() }
         .photosPicker(isPresented: $photos, selection: $photo, matching: .images)
         .onChange(of: photo) { _, item in
             guard let item else { return }
@@ -2694,12 +2728,6 @@ private struct ImageSearchControls: View {
         .alert("Couldn’t Read Image", isPresented: $failed) {
             Button("OK", role: .cancel) {}
         } message: { Text("Choose another image and try again.") }
-        .alert("Send Image to Google Lens?", isPresented: Binding(
-            get: { upload != nil }, set: { if !$0 { upload = nil } }
-        ), presenting: upload) { request in
-            Button("Search") { search(request) }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in Text("Google will receive this image to find visual matches.") }
     }
 
     private func takePhoto() {
@@ -2715,17 +2743,24 @@ private struct ImageSearchControls: View {
 
     private func prepare(_ read: @escaping @Sendable () async throws -> Data?) {
         busy = true
-        Task {
+        preparation = Task {
             defer { busy = false }
-            let request = await Task.detached(priority: .userInitiated) {
-                guard let data = try? await read() else { return nil as URLRequest? }
-                return Self.lensRequest(data)
+            let image = await Task.detached(priority: .userInitiated) {
+                guard let data = try? await read() else { return nil as SearchImage? }
+                return SearchImage(data)
             }.value
-            if let request { upload = request } else { failed = true }
+            guard !Task.isCancelled else { return }
+            if let image { attach(image) } else { failed = true }
         }
     }
+}
 
-    nonisolated private static func lensRequest(_ data: Data) -> URLRequest? {
+private nonisolated struct SearchImage: Sendable {
+    let thumbnail: UIImage
+    private let body: Data
+    private let boundary = UUID().uuidString
+
+    init?(_ data: Data) {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -2734,14 +2769,29 @@ private struct ImageSearchControls: View {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.9) else { return nil }
-        let boundary = UUID().uuidString
-        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
-        var request = URLRequest(url: URL(string: "https://lens.google.com/v3/upload?ep=ccm&s=&st=\(timestamp)")!)
-        request.httpMethod = "POST"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        thumbnail = UIImage(cgImage: image).preparingThumbnail(of: CGSize(width: 128, height: 128)) ?? UIImage(cgImage: image)
         var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"encoded_image\"; filename=\"image.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8)
         body.append(jpeg)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        self.body = body
+    }
+
+    func request(for text: String) -> URLRequest {
+        var components = URLComponents(string: "https://lens.google.com/v3/upload")!
+        var items = [
+            URLQueryItem(name: "ep", value: "ccm"),
+            URLQueryItem(name: "st", value: String(Int64(Date().timeIntervalSince1970 * 1000)))
+        ]
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
+            items.append(URLQueryItem(name: "lns_mode", value: "mu"))
+        }
+        components.queryItems = items
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         return request
     }
