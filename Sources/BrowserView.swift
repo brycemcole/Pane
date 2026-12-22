@@ -190,7 +190,6 @@ struct BrowserView: View {
     @GestureState private var barGestureActive = false
     @FocusState private var fieldFocused: Bool
     @State private var searchImage: SearchImage?
-    @State private var confirmImageSearch = false
 
     var body: some View {
         @Bindable var extensions = store.extensions
@@ -1155,16 +1154,12 @@ struct BrowserView: View {
         } content: { takePhoto in
             searchField(takePhoto: takePhoto)
         }
-        .alert("Search with Google Lens?", isPresented: $confirmImageSearch, presenting: searchImage) { image in
-            Button("Search") {
-                let request = image.request(for: query)
-                endEditing()
-                store.newTab().load(request)
-            }
-            Button("Cancel", role: .cancel) { fieldFocused = true }
-        } message: { _ in
-            Text("Google will receive your image and any text you enter.")
-        }
+    }
+
+    private func submitImageSearch(_ image: SearchImage) {
+        let request = image.request(for: query)
+        endEditing()
+        store.newTab().load(request)
     }
 
     private func searchField(takePhoto: @escaping () -> Void) -> some View {
@@ -1197,8 +1192,8 @@ struct BrowserView: View {
                 .keyboardType(.webSearch)
                 .submitLabel(searchImage == nil ? .go : .search)
                 .onSubmit {
-                    if searchImage != nil {
-                        confirmImageSearch = true
+                    if let searchImage {
+                        submitImageSearch(searchImage)
                         return
                     }
                     store.open(query + (completion ?? ""))
@@ -1221,7 +1216,7 @@ struct BrowserView: View {
                 .clipped()
             if searchImage != nil || query.isEmpty {
                 Button {
-                    if searchImage != nil { confirmImageSearch = true } else { takePhoto() }
+                    if let searchImage { submitImageSearch(searchImage) } else { takePhoto() }
                 } label: {
                     Image(systemName: searchImage == nil ? "camera" : "arrow.up.circle.fill")
                         .font(searchImage == nil ? .body : .title)
@@ -1663,7 +1658,6 @@ struct BrowserView: View {
 
     private func endEditing() {
         searchImage = nil
-        confirmImageSearch = false
         fieldFocused = false
         editing = false
         pageKeyboardVisible = false
@@ -2681,11 +2675,9 @@ private struct ImageSearchControls<Content: View>: View {
     var body: some View {
         HStack(spacing: 7) {
             Menu {
-                Section("Add to Google Lens") {
-                    Button("Camera", systemImage: "camera", action: takePhoto)
-                    Button("Photos", systemImage: "photo.on.rectangle") { photos = true }
-                    Button("Files", systemImage: "folder") { files = true }
-                }
+                Button("Camera", systemImage: "camera", action: takePhoto)
+                Button("Photos", systemImage: "photo.on.rectangle") { photos = true }
+                Button("Files", systemImage: "folder") { files = true }
             } label: {
                 Group {
                     if busy { ProgressView() } else { Image(systemName: "plus").font(.title3) }
