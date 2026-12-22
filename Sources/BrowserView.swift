@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import PhotosUI
 import AVFoundation
 import SwiftUI
@@ -164,7 +165,6 @@ struct BrowserView: View {
     @State private var editing = false
     @State private var query = ""
     @State private var initialQuery = ""
-    @State private var selection: TextSelection?
     @State private var suppressCompletion = false
     @State private var remoteSuggestions: [SearchCompletion] = []
     @State private var copiedLink: URL?
@@ -188,7 +188,6 @@ struct BrowserView: View {
     @State private var dragStart: CGPoint = .zero
     @GestureState private var pillGestureActive = false
     @GestureState private var barGestureActive = false
-    @FocusState private var fieldFocused: Bool
     @State private var searchImage: SearchImage?
 
     var body: some View {
@@ -531,10 +530,6 @@ struct BrowserView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { updatePageKeyboard(from: $0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in pageKeyboardVisible = false }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in pageKeyboardVisible = false }
-        .onChange(of: fieldFocused) { _, focused in
-            guard focused, !query.isEmpty, query == initialQuery else { return }
-            DispatchQueue.main.async { selection = TextSelection(range: query.startIndex..<query.endIndex) }
-        }
         .onChange(of: pillGestureActive || barGestureActive) { _, active in
             guard !active else { return }
             Task { @MainActor in
@@ -554,7 +549,6 @@ struct BrowserView: View {
     private func updatePageKeyboard(from note: Notification) {
         guard scenePhase == .active,
               !editing,
-              !fieldFocused,
               sheet == nil,
               !switcherMotion.isPresented,
               !store.isLocked,
@@ -1149,20 +1143,18 @@ struct BrowserView: View {
         ImageSearchControls { image in
             if query == initialQuery { query = "" }
             searchImage = image
-            remoteSuggestions = []
-            fieldFocused = true
-        } content: {
-            searchField
+        } content: { paste in
+            searchField(paste: paste)
         }
     }
 
-    private func submitImageSearch(_ image: SearchImage) {
-        let request = image.request(for: query)
+    private func submitImageSearch(_ image: SearchImage, text: String? = nil) {
+        let request = image.request(for: text ?? query)
         endEditing()
         store.newTab().load(request)
     }
 
-    private var searchField: some View {
+    private func searchField(paste: @escaping (NSItemProvider) -> Void) -> some View {
         HStack(spacing: 8) {
             if let searchImage {
                 Button { self.searchImage = nil } label: {
@@ -1183,22 +1175,18 @@ struct BrowserView: View {
                 .padding(.leading, -12)
                 .accessibilityLabel("Remove Image")
             }
-            TextField(searchImage != nil ? "Add text" : (store.privateMode ? "Private Search" : "Search or enter website"), text: $query, selection: $selection)
-                .font(.body)
-                .focused($fieldFocused)
-                .accessibilityIdentifier("addressField")
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.webSearch)
-                .submitLabel(searchImage == nil ? .go : .search)
-                .onSubmit {
-                    if let searchImage {
-                        submitImageSearch(searchImage)
-                        return
-                    }
+            AddressTextField(
+                text: $query,
+                placeholder: searchImage != nil ? "Add text" : (store.privateMode ? "Private Search" : "Search or enter website"),
+                hasImage: searchImage != nil, selectAll: query == initialQuery, pasteImage: paste
+            ) {
+                if let searchImage {
+                    submitImageSearch(searchImage)
+                } else {
                     store.open(query + (completion ?? ""))
                     endEditing()
                 }
+            }
                 .overlay(alignment: .leading) {
                     if let completion {
                         HStack(spacing: 0) {
@@ -1358,7 +1346,7 @@ struct BrowserView: View {
         let showAsk = tab?.canAsk == true && (query == initialQuery || query.isEmpty)
         let panelMaxHeight = min(400, max(96, availableHeight - (availableHeight < 520 ? 275 : 440)))
         let edge: Edge = store.settings.tabBarStyle == .top ? .top : .bottom
-        if searchImage == nil && (showAsk || !rows.isEmpty) {
+        if showAsk || !rows.isEmpty {
             ScrollView {
                 VStack(spacing: 0) {
                     if showAsk {
@@ -1396,6 +1384,11 @@ struct BrowserView: View {
         let hasFillButton = row.kind == .search || row.kind == .link || row.kind == .calculation
         return HStack(spacing: 0) {
             Button {
+                if let searchImage, row.kind == .search || row.kind == .copiedText || row.kind == .calculation {
+                    let text = row.kind == .calculation ? query : (row.fillText ?? row.title)
+                    submitImageSearch(searchImage, text: text)
+                    return
+                }
                 switch row.kind {
                 case .openTab:
                     if let tabID = row.tabID, let target = store.tabs.first(where: { $0.id == tabID }) {
@@ -1480,7 +1473,7 @@ struct BrowserView: View {
     @discardableResult
     private func applyCachedSuggestions() -> (items: [SearchCompletion], shouldFetch: Bool) {
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard searchImage == nil, editing, store.settings.searchSuggestions, !q.isEmpty, query != initialQuery, !q.contains("://") else {
+        guard editing, store.settings.searchSuggestions, !q.isEmpty, query != initialQuery, !q.contains("://") else {
             remoteSuggestions = []
             return ([], false)
         }
@@ -1497,7 +1490,7 @@ struct BrowserView: View {
         let engine = store.settings.searchEngine
         let privateMode = store.privateMode
         let results = await store.suggestionCache.fetch(query: q, engine: engine, privateMode: privateMode)
-        guard !Task.isCancelled, searchImage == nil, editing, query.trimmingCharacters(in: .whitespaces) == q else { return }
+        guard !Task.isCancelled, editing, query.trimmingCharacters(in: .whitespaces) == q else { return }
         if !results.isEmpty || cached.items.isEmpty {
             remoteSuggestions = results
         }
@@ -1649,14 +1642,11 @@ struct BrowserView: View {
         initialQuery = query
         suppressCompletion = true
         editing = true
-        fieldFocused = true
-        if !query.isEmpty { selection = TextSelection(range: query.startIndex..<query.endIndex) }
         Task { await checkClipboard() }
     }
 
     private func endEditing() {
         searchImage = nil
-        fieldFocused = false
         editing = false
         pageKeyboardVisible = false
         remoteSuggestions = []
@@ -2658,9 +2648,78 @@ private struct DownloadDot: View {
     }
 }
 
+private struct AddressTextField: UIViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let hasImage: Bool
+    let selectAll: Bool
+    let pasteImage: (NSItemProvider) -> Void
+    let submit: () -> Void
+
+    func makeUIView(context: Context) -> Field {
+        let field = Field()
+        field.accessibilityIdentifier = "addressField"
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.keyboardType = .webSearch
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.addTarget(field, action: #selector(Field.changed), for: .editingChanged)
+        field.addTarget(field, action: #selector(Field.didSubmit), for: .editingDidEndOnExit)
+        return field
+    }
+
+    func updateUIView(_ field: Field, context: Context) {
+        field.input = self
+        if field.text != text && field.markedTextRange == nil { field.text = text }
+        field.placeholder = placeholder
+        let key: UIReturnKeyType = hasImage ? .search : .go
+        if field.returnKeyType != key {
+            field.returnKeyType = key
+            if field.isFirstResponder { field.reloadInputViews() }
+        }
+        field.focusIfNeeded()
+    }
+
+    final class Field: UITextField {
+        var input: AddressTextField?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            focusIfNeeded()
+        }
+
+        func focusIfNeeded() {
+            guard window != nil, !isFirstResponder, input != nil else { return }
+            if becomeFirstResponder(), input?.selectAll == true, hasText { selectAll(nil) }
+        }
+
+        @objc func changed() { input?.text = text ?? "" }
+        @objc func didSubmit() { input?.submit() }
+
+        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+            if action == #selector(paste(_:)), UIPasteboard.general.hasImages { return true }
+            return super.canPerformAction(action, withSender: sender)
+        }
+
+        override func paste(_ sender: Any?) {
+            let board = UIPasteboard.general
+            if board.hasImages, let provider = board.itemProviders.first(where: {
+                $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            }) {
+                input?.pasteImage(provider)
+            } else {
+                super.paste(sender)
+            }
+        }
+    }
+}
+
 private struct ImageSearchControls<Content: View>: View {
     let attach: (SearchImage) -> Void
-    let content: () -> Content
+    let content: (@escaping (NSItemProvider) -> Void) -> Content
     @State private var camera = false
     @State private var photos = false
     @State private var files = false
@@ -2685,7 +2744,17 @@ private struct ImageSearchControls<Content: View>: View {
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .circle)
             .accessibilityLabel("Add Image")
-            content()
+            content { provider in
+                guard !busy else { return }
+                prepare {
+                    try await withCheckedThrowingContinuation { continuation in
+                        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, error in
+                            if let error { continuation.resume(throwing: error) }
+                            else { continuation.resume(returning: data) }
+                        }
+                    }
+                }
+            }
         }
         .disabled(busy)
         .onDisappear { preparation?.cancel() }
