@@ -374,6 +374,28 @@ final class BookmarkStore {
         save()
     }
 
+    func reorderFavorites(_ group: [Bookmark], from source: IndexSet, to destination: Int) {
+        let ids = Set(group.map(\.id))
+        var updated = items
+        let slots = updated.indices.filter { ids.contains(updated[$0].id) }
+        var ordered = slots.map { updated[$0] }
+        guard ordered.map(\.id) == group.map(\.id) else { return }
+        ordered.move(fromOffsets: source, toOffset: destination)
+        for (slot, bookmark) in zip(slots, ordered) { updated[slot] = bookmark }
+        items = updated
+        save()
+    }
+
+    func reorderFavoriteFolders(from source: IndexSet, to destination: Int) {
+        var updated = folders
+        let slots = updated.indices.filter { updated[$0].isFavorite }
+        var ordered = slots.map { updated[$0] }
+        ordered.move(fromOffsets: source, toOffset: destination)
+        for (slot, folder) in zip(slots, ordered) { updated[slot] = folder }
+        folders = updated
+        saveFolders()
+    }
+
     func move(favorite: Bool, fromOffsets source: IndexSet, toOffset destination: Int) {
         var rootGroup = items.filter { $0.isFavorite == favorite && $0.folderID == nil }
         rootGroup.move(fromOffsets: source, toOffset: destination)

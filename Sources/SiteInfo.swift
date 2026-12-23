@@ -6,6 +6,8 @@ nonisolated struct SiteInfo: Codable, Sendable {
     var description: String?
     var imageURL: URL?
     var headlines: [String] = []
+    var headlineURLs: [URL]?
+    var linkReaderVersion: Int? = 1
     var fetched = Date.now
 
     init(description: String? = nil, imageURL: URL? = nil, headlines: [String] = [], fetched: Date = .now) {
@@ -77,6 +79,7 @@ final class SiteInfoStore {
         }
         let ttl: TimeInterval = (infos[k]?.headlines.isEmpty == false || Self.hasKnownFeed(url)) ? 900 : 6 * 3600
         if let existing = infos[k],
+           existing.linkReaderVersion == 1,
            !(existing.headlines.isEmpty && Self.hasKnownFeed(url)),
            Date.now.timeIntervalSince(existing.fetched) < ttl { return }
         inflight.insert(k)
@@ -86,6 +89,7 @@ final class SiteInfoStore {
         guard profileID == ProfileStorage.activeID else { return }
         if info.headlines.isEmpty, let previous = infos[k], !previous.headlines.isEmpty {
             info.headlines = previous.headlines
+            info.headlineURLs = previous.headlineURLs
             if info.description == nil { info.description = previous.description }
         }
         infos[k] = info
@@ -185,6 +189,17 @@ final class SiteInfoStore {
         let host = normalizedHost(url)
         var info = SiteInfo()
 
+        let subreddit = await FeedReader.subredditFeed(url) != nil
+        if url.scheme == "https", subreddit || !hasKnownFeed(url),
+           let items = try? await FeedReader.read(url, forChatGPT: false) {
+            let links = await FeedReader.localSelection(items.filter { isSafePublicHTTPURL($0.url) }).prefix(3)
+            if !links.isEmpty {
+                info.headlines = links.map(\.title)
+                info.headlineURLs = links.map(\.url)
+                return info
+            }
+        }
+        if subreddit { return info }
         async let pageTask = fetchPage(url)
         var headlines: [String] = []
         if host == "news.ycombinator.com" {

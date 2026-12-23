@@ -91,15 +91,22 @@ extension BrowserStore {
         }
         var saved: [SavedTab] = []
         var active: Int?
+        var recent: Int?
         var groupFallback: Int?
         for tab in tabs where !tab.isPrivate {
             guard let url = tab.url, !ExtensionManager.isExtensionURL(url) else { continue }
             if tab === activeTab { active = saved.count }
-            if groupFallback == nil && tab.groupID == activeGroupID { groupFallback = saved.count }
+            if tab.lastAccessed >= (recent.flatMap { saved[$0].lastAccessed } ?? .distantPast) {
+                recent = saved.count
+            }
+            if tab.groupID == activeGroupID,
+               tab.lastAccessed >= (groupFallback.flatMap { saved[$0].lastAccessed } ?? .distantPast) {
+                groupFallback = saved.count
+            }
             saved.append(savedTab(for: tab, url: url))
         }
         let closed = settings.saveHistory ? recentlyClosed.filter { !bookmarks.isProtected($0.tab.url) } : []
-        let session = SavedSession(tabs: saved, active: active ?? groupFallback ?? 0, activeGroupID: activeGroupID, closed: closed)
+        let session = SavedSession(tabs: saved, active: active ?? groupFallback ?? recent ?? 0, activeGroupID: activeGroupID, closed: closed)
         let versioned = SessionData(version: SessionData.currentVersion, session: session)
         Self.sessionQueue.async {
             if let data = try? JSONEncoder().encode(versioned) {
@@ -148,7 +155,17 @@ extension BrowserStore {
             append(tab)
             extensions.controller.didOpenTab(tab)
         }
-        let chosen = tabs[min(max(session.active, 0), tabs.count - 1)]
+        var index = tabs.indices.contains(session.active) ? session.active : 0
+        // Older sessions saved the first group member when the active tab had no URL.
+        let group = session.tabs.indices.filter { session.tabs[$0].groupID == session.activeGroupID }
+        if index == group.first || !tabs.indices.contains(session.active),
+           let latest = group.max(by: {
+               (session.tabs[$0].lastAccessed ?? .distantPast) < (session.tabs[$1].lastAccessed ?? .distantPast)
+           }), let accessed = session.tabs[latest].lastAccessed,
+           accessed > (session.tabs[index].lastAccessed ?? .distantPast) {
+            index = latest
+        }
+        let chosen = tabs[index]
         if let savedGroup = session.activeGroupID, validGroupIDs.contains(savedGroup) {
             setRestoredGroup(savedGroup)
         } else {
