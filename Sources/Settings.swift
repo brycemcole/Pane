@@ -596,6 +596,15 @@ enum ClearRange: CaseIterable, Identifiable {
     }
 }
 
+enum StartPageSection: String, CaseIterable {
+    case favorites, frequentlyVisited, readingList, feeds
+
+    static func order(from saved: [String]) -> [Self] {
+        var seen = Set<Self>()
+        return (saved.compactMap(Self.init(rawValue:)) + allCases).filter { seen.insert($0).inserted }
+    }
+}
+
 @Observable
 final class BrowserSettings {
     static var supportsSecurityModes: Bool {
@@ -631,6 +640,9 @@ final class BrowserSettings {
     var startupPage: StartupPage { didSet { defaults.set(startupPage.rawValue, forKey: "startupPage") } }
     var autoCloseTabs: AutoCloseTabs { didSet { defaults.set(autoCloseTabs.rawValue, forKey: "autoCloseTabs") } }
     var tabBarStyle: TabBarStyle { didSet { defaults.set(tabBarStyle.rawValue, forKey: "tabBarStyle") } }
+    var startPageOrder: [StartPageSection] {
+        didSet { defaults.set(startPageOrder.map(\.rawValue), forKey: "startPageOrder") }
+    }
     var showFrequentlyVisited: Bool { didSet { defaults.set(showFrequentlyVisited, forKey: "showFrequentlyVisited") } }
     var showReadingListOnStart: Bool { didSet { defaults.set(showReadingListOnStart, forKey: "showReadingListOnStart") } }
     var videoExport: VideoExport { didSet { defaults.set(videoExport.rawValue, forKey: "videoExport") } }
@@ -656,6 +668,7 @@ final class BrowserSettings {
         startupPage = StartupPage(rawValue: d.string(forKey: "startupPage") ?? "") ?? .lastTab
         autoCloseTabs = AutoCloseTabs(rawValue: d.string(forKey: "autoCloseTabs") ?? "") ?? .manually
         tabBarStyle = TabBarStyle(rawValue: d.string(forKey: "tabBarStyle") ?? "") ?? .compact
+        startPageOrder = StartPageSection.order(from: d.stringArray(forKey: "startPageOrder") ?? [])
         showFrequentlyVisited = flag("showFrequentlyVisited", true)
         showReadingListOnStart = flag("showReadingListOnStart", true)
         newTabLinksInSameTab = flag("newTabLinksInSameTab", false)
@@ -690,6 +703,7 @@ final class BrowserSettings {
         startupPage = .lastTab
         autoCloseTabs = .manually
         tabBarStyle = .compact
+        startPageOrder = StartPageSection.allCases
         showFrequentlyVisited = true
         showReadingListOnStart = true
         videoExport = .smaller

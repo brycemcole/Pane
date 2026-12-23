@@ -49,115 +49,168 @@ struct StartPage: View {
         }
     }
 
-    var body: some View {
+    private var flowColumns: Int { typeSize.isAccessibilitySize ? 2 : 4 }
+
+    private func moveFavorite(_ items: [String], onto target: Bookmark) {
+        let favorites = store.bookmarks.favorites.filter { store.privateMode || ($0.feed == nil) == (target.feed == nil) }
+        guard let value = items.first, let id = UUID(uuidString: value),
+              let from = favorites.firstIndex(where: { $0.id == id }),
+              let to = favorites.firstIndex(where: { $0.id == target.id }),
+              from != to else { return }
+        store.bookmarks.reorderFavorites(favorites, from: IndexSet(integer: from), to: from < to ? to + 1 : to)
+    }
+
+    @ViewBuilder
+    private var favoritesSection: some View {
         let favoriteFolders = store.bookmarks.folders(favorite: true)
         let favorites = store.bookmarks.favorites.filter { store.privateMode || $0.feed == nil }
-        let flowColumns = typeSize.isAccessibilitySize ? 2 : 4
+        VStack(alignment: .leading, spacing: 14) {
+            sectionHeader("Favorites", action: favorites.isEmpty && favoriteFolders.isEmpty ? nil : "See All") {
+                store.requestedSheet = .favorites
+            }
+            if favorites.isEmpty && favoriteFolders.isEmpty {
+                Text("Tap Favorite in the More menu on any page to add a favorite here.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                favoriteGrid(columns: flowColumns, compact: favorites.count + favoriteFolders.count > 24 && favorites.allSatisfy { $0.tile == .compact }) {
+                    ForEach(favoriteFolders) { folder in
+                        Button { openFolder(folder) } label: {
+                            VStack(spacing: 7) {
+                                FolderTile(folder: folder, size: 56)
+                                Text(folder.name).font(.caption).lineLimit(1).foregroundStyle(.primary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .top)
+                        }
+                        .buttonStyle(TilePressStyle())
+                        .tileSpan(1)
+                        .accessibilityLabel(folder.isLocked ? "\(folder.name), locked folder" : "\(folder.name), folder")
+                        .contentShape(Rectangle())
+                        .draggable(folder.id.uuidString)
+                        .dropDestination(for: String.self) { items, _ in
+                            if let value = items.first, let id = UUID(uuidString: value),
+                               let from = favoriteFolders.firstIndex(where: { $0.id == id }),
+                               let to = favoriteFolders.firstIndex(where: { $0.id == folder.id }) {
+                                guard from != to else { return }
+                                store.bookmarks.reorderFavoriteFolders(from: IndexSet(integer: from), to: from < to ? to + 1 : to)
+                            } else {
+                                _ = store.bookmarks.drop(items, into: folder)
+                            }
+                        }
+                    }
+                    ForEach(favorites) { bookmark in
+                        FavoriteTile(bookmark: bookmark, open: open)
+                            .buttonStyle(TilePressStyle())
+                            .contentShape(Rectangle())
+                            .contextMenu {
+                                FeedMenu(title: bookmark.title, url: bookmark.url)
+                                Picker("Size", selection: Binding(get: { bookmark.tile }, set: { store.bookmarks.setTile(bookmark, $0) })) {
+                                    ForEach(TileSize.allCases, id: \.self) { Label($0.label, systemImage: $0.systemImage).tag($0) }
+                                }
+                                Button { store.bookmarks.setFavorite(bookmark, false) } label: { Label("Remove from Favorites", systemImage: "star.slash") }
+                                Button(role: .destructive) { store.bookmarks.remove(bookmark) } label: { Label("Delete", systemImage: "trash") }
+                            }
+                            .draggable(bookmark.id.uuidString) {
+                                SiteTile(url: bookmark.url, name: bookmark.displayName, cachedOnly: store.privateMode)
+                                    .frame(width: 88)
+                            }
+                            .dropDestination(for: String.self) { items, _ in
+                                moveFavorite(items, onto: bookmark)
+                            }
+                            .tileSpan(bookmark.tile.span)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var frequentSection: some View {
+        let frequent = frequentlyVisited
+        if !frequent.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                sectionHeader("Frequently Visited")
+                TileFlow(spacing: 12, maxColumns: flowColumns) {
+                    ForEach(frequent) { entry in
+                        Button { open(entry.url) } label: {
+                            let host = entry.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 }
+                            SiteTile(url: entry.url, name: entry.url.port == nil ? host ?? entry.title : entry.title, cachedOnly: store.privateMode)
+                        }
+                        .buttonStyle(TilePressStyle())
+                        .tileSpan(1)
+                        .contextMenu {
+                            Button {
+                                store.bookmarks.toggleFavorite(title: entry.title, url: entry.url)
+                                store.showToast("Added to Favorites")
+                            } label: { Label("Add to Favorites", systemImage: "star") }
+                            Button { store.newTab(url: entry.url) } label: { Label("Open in New Tab", systemImage: "plus.square.on.square") }
+                            Button(role: .destructive) {
+                                store.history.removeAll(forSiteOf: entry.url)
+                            } label: { Label("Remove", systemImage: "trash") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var readingSection: some View {
+        let reading = unreadReadingList
+        if !reading.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                sectionHeader("Reading List", action: "See All") { store.requestedSheet = .readingList }
+                VStack(spacing: 0) {
+                    ForEach(Array(reading.enumerated()), id: \.element.id) { index, item in
+                        Button {
+                            store.readingList.markRead(item)
+                            open(item.url)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Favicon(url: item.url, size: 32)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                        .foregroundStyle(.primary)
+                                    let hostLabel = item.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? item.url.absoluteString
+                                    Text(hostLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.vertical, 10)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        if index < reading.count - 1 {
+                            Divider().padding(.leading, 44)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 32) {
-                VStack(alignment: .leading, spacing: 14) {
-                    sectionHeader("Favorites", action: favorites.isEmpty && favoriteFolders.isEmpty ? nil : "See All") {
-                        store.requestedSheet = .favorites
-                    }
-                    if favorites.isEmpty && favoriteFolders.isEmpty {
-                        Text("Tap Favorite in the More menu on any page to add a favorite here.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        favoriteGrid(columns: flowColumns, compact: favorites.count + favoriteFolders.count > 24 && favorites.allSatisfy { $0.tile == .compact }) {
-                            ForEach(favoriteFolders) { folder in
-                                Button { openFolder(folder) } label: {
-                                    VStack(spacing: 7) {
-                                        FolderTile(folder: folder, size: 56)
-                                        Text(folder.name).font(.caption).lineLimit(1).foregroundStyle(.primary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .top)
-                                }
-                                .buttonStyle(TilePressStyle())
-                                .tileSpan(1)
-                                .accessibilityLabel(folder.isLocked ? "\(folder.name), locked folder" : "\(folder.name), folder")
-                                .dropDestination(for: String.self, isEnabled: store.bookmarks.isUnlocked(folder)) { items, _ in
-                                    _ = store.bookmarks.drop(items, into: folder)
-                                }
-                            }
-                            ForEach(favorites) { bookmark in
-                                Button { open(bookmark.url) } label: { FavoriteTile(bookmark: bookmark) }
-                                    .buttonStyle(TilePressStyle())
-                                    .tileSpan(bookmark.tile.span)
-                                    .draggable(bookmark.id.uuidString)
-                                    .contextMenu {
-                                        FeedMenu(title: bookmark.title, url: bookmark.url)
-                                        Picker("Size", selection: Binding(get: { bookmark.tile }, set: { store.bookmarks.setTile(bookmark, $0) })) {
-                                            ForEach(TileSize.allCases, id: \.self) { Label($0.label, systemImage: $0.systemImage).tag($0) }
+                ForEach(store.settings.startPageOrder, id: \.self) { section in
+                    switch section {
+                    case .favorites: favoritesSection
+                    case .frequentlyVisited: frequentSection
+                    case .readingList: readingSection
+                    case .feeds:
+                        if !store.privateMode {
+                            ForEach(store.bookmarks.favorites) { bookmark in
+                                if let mode = bookmark.feed {
+                                    FavoriteFeed(bookmark: bookmark, mode: mode, open: open)
+                                        .dropDestination(for: String.self) { items, _ in
+                                            moveFavorite(items, onto: bookmark)
                                         }
-                                        Button { store.bookmarks.setFavorite(bookmark, false) } label: { Label("Remove from Favorites", systemImage: "star.slash") }
-                                        Button(role: .destructive) { store.bookmarks.remove(bookmark) } label: { Label("Delete", systemImage: "trash") }
-                                    }
-                            }
-                        }
-                    }
-                }
-                .padding(.top, 24)
-
-                let frequent = frequentlyVisited
-                if !frequent.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        sectionHeader("Frequently Visited")
-                        TileFlow(spacing: 12, maxColumns: flowColumns) {
-                            ForEach(frequent) { entry in
-                                Button { open(entry.url) } label: {
-                                    let host = entry.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 }
-                                    SiteTile(url: entry.url, name: entry.url.port == nil ? host ?? entry.title : entry.title, cachedOnly: store.privateMode)
-                                }
-                                .buttonStyle(TilePressStyle())
-                                .tileSpan(1)
-                                .contextMenu {
-                                    Button {
-                                        store.bookmarks.toggleFavorite(title: entry.title, url: entry.url)
-                                        store.showToast("Added to Favorites")
-                                    } label: { Label("Add to Favorites", systemImage: "star") }
-                                    Button { store.newTab(url: entry.url) } label: { Label("Open in New Tab", systemImage: "plus.square.on.square") }
-                                    Button(role: .destructive) {
-                                        store.history.removeAll(forSiteOf: entry.url)
-                                    } label: { Label("Remove", systemImage: "trash") }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let reading = unreadReadingList
-                if !reading.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        sectionHeader("Reading List", action: "See All") { store.requestedSheet = .readingList }
-                        VStack(spacing: 0) {
-                            ForEach(Array(reading.enumerated()), id: \.element.id) { index, item in
-                                Button {
-                                    store.readingList.markRead(item)
-                                    open(item.url)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Favicon(url: item.url, size: 32)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.title)
-                                                .font(.subheadline.weight(.medium))
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                                .foregroundStyle(.primary)
-                                            let hostLabel = item.url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? item.url.absoluteString
-                                            Text(hostLabel)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer(minLength: 0)
-                                    }
-                                    .padding(.vertical, 10)
-                                    .contentShape(.rect)
-                                }
-                                .buttonStyle(.plain)
-                                if index < reading.count - 1 {
-                                    Divider().padding(.leading, 44)
                                 }
                             }
                         }
@@ -165,12 +218,6 @@ struct StartPage: View {
                 }
 
                 if !store.privateMode {
-                    ForEach(store.bookmarks.favorites) { bookmark in
-                        if let mode = bookmark.feed {
-                            FavoriteFeed(bookmark: bookmark, mode: mode, open: open)
-                        }
-                    }
-
                     Button { customizing = true } label: {
                         Label("Customize Start Page", systemImage: "slider.horizontal.3")
                             .font(.subheadline.weight(.medium))
@@ -181,6 +228,7 @@ struct StartPage: View {
                     .buttonStyle(.plain)
                 }
             }
+            .padding(.top, 24)
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 20)
@@ -217,10 +265,22 @@ private struct StartPageCustomizeSheet: View {
         NavigationStack {
             Form {
                 Section("Start Page Sections") {
-                    Toggle("Frequently Visited", isOn: $settings.showFrequentlyVisited)
-                    Toggle("Reading List", isOn: $settings.showReadingListOnStart)
+                    ForEach(settings.startPageOrder, id: \.self) { section in
+                        switch section {
+                        case .favorites: Text("Favorites")
+                        case .frequentlyVisited:
+                            Toggle("Frequently Visited", isOn: $settings.showFrequentlyVisited)
+                        case .readingList:
+                            Toggle("Reading List", isOn: $settings.showReadingListOnStart)
+                        case .feeds: Text("Favorite Feeds")
+                        }
+                    }
+                    .onMove { source, destination in
+                        settings.startPageOrder.move(fromOffsets: source, toOffset: destination)
+                    }
                 }
             }
+            .environment(\.editMode, .constant(.active))
             .navigationTitle("Customize Start Page")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -228,7 +288,7 @@ private struct StartPageCustomizeSheet: View {
             }
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
-        .presentationDetents([.height(260)])
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -648,6 +708,7 @@ struct SiteTile: View {
 struct FavoriteTile: View {
     @Environment(BrowserStore.self) private var store
     let bookmark: Bookmark
+    let open: (URL) -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
     private var site: SiteInfoStore { .shared }
 
@@ -655,29 +716,41 @@ struct FavoriteTile: View {
         Group {
             switch bookmark.tile {
             case .compact:
-                SiteTile(url: bookmark.url, name: bookmark.displayName, cachedOnly: store.privateMode)
-            case .medium:
-                VStack(spacing: 8) {
-                    Favicon(url: bookmark.url, size: 42, cachedOnly: store.privateMode)
-                    Text(bookmark.displayName).font(.subheadline.weight(.semibold)).lineLimit(2)
+                Button { open(bookmark.url) } label: {
+                    SiteTile(url: bookmark.url, name: bookmark.displayName, cachedOnly: store.privateMode)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
+            case .medium:
+                Button { open(bookmark.url) } label: {
+                    VStack(spacing: 8) {
+                        Favicon(url: bookmark.url, size: 42, cachedOnly: store.privateMode)
+                        Text(bookmark.displayName).font(.subheadline.weight(.semibold)).lineLimit(2)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
+                }
             case .wide:
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 10) {
-                        Favicon(url: bookmark.url, size: 32, cachedOnly: store.privateMode)
-                        Text(bookmark.displayName).font(.headline).lineLimit(2)
-                        Spacer(minLength: 0)
-                        Image(systemName: "arrow.up.right").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                    Button { open(bookmark.url) } label: {
+                        HStack(spacing: 10) {
+                            Favicon(url: bookmark.url, size: 32, cachedOnly: store.privateMode)
+                            Text(bookmark.displayName).font(.headline).lineLimit(2)
+                            Spacer(minLength: 0)
+                            Image(systemName: "arrow.up.right").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                        }
                     }
                     if let info = site.info(for: bookmark.url) {
                         if info.headlines.isEmpty, let summary = info.description {
-                            Text(summary).font(.subheadline).lineLimit(2).foregroundStyle(.secondary)
+                            Button { open(bookmark.url) } label: {
+                                Text(summary).font(.subheadline).lineLimit(2).foregroundStyle(.secondary)
+                            }
                         } else {
-                            ForEach(Array(info.headlines.prefix(2).enumerated()), id: \.offset) { _, headline in
-                                Text(headline).font(.subheadline).lineLimit(typeSize.isAccessibilitySize ? 3 : 2)
+                            ForEach(Array(info.headlines.prefix(2).enumerated()), id: \.offset) { index, headline in
+                                Button { open(info.headlineURLs?.dropFirst(index).first ?? bookmark.url) } label: {
+                                    Text(headline).font(.subheadline).lineLimit(typeSize.isAccessibilitySize ? 3 : 2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
                             }
                         }
                     }
