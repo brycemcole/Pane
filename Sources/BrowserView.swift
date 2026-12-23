@@ -156,7 +156,6 @@ struct BrowserView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var barGlassNS
     @Namespace private var topGlassNS
-    @State private var morePresented = false
     @State private var sheet: BrowserSheet?
     @State private var askTab: BrowserTab?
     @State private var queuedSheet: BrowserSheet?
@@ -504,7 +503,7 @@ struct BrowserView: View {
         ZStack {
             pageStack(pageInsets: pageInsets)
                 .ignoresSafeArea(.keyboard, edges: .bottom)
-                .allowsHitTesting(!editing && !morePresented)
+                .allowsHitTesting(!editing)
                 .modifier(PageLiftModifier(motion: switcherMotion, tab: tab, reduceMotion: reduceMotion))
                 .ignoresSafeArea()
 
@@ -880,7 +879,6 @@ struct BrowserView: View {
 
     private var classicToolbar: some View {
         ClassicToolbarView(
-            morePresented: $morePresented,
             onBack: {
                 guard let tab else { return }
                 if tab.canGoBack { tab.webView.goBack() } else {
@@ -971,7 +969,7 @@ struct BrowserView: View {
         .glassEffect(pillGlass, in: .capsule)
         .overlay(alignment: .bottom) { ProgressLineView(tab: tab) }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pillWidth = $0 }
-        .highPriorityGesture(tabSwipe)
+        .simultaneousGesture(tabSwipe)
         .contextMenu {
             if let tab, let url = tab.url {
                 Button { UIPasteboard.general.url = url; store.showToast("Copied Link") } label: {
@@ -1557,7 +1555,6 @@ struct BrowserView: View {
 
     private var moreMenu: some View {
         BrowserMoreMenu(
-            morePresented: $morePresented,
             isCircleGlass: true,
             onNewTab: {
                 store.newTab()
@@ -1982,11 +1979,11 @@ private struct ActivePageView: View {
                     WebViewContainer(tab: tab, insets: insets, swipeEnabled: swipeEnabled, onScroll: onScroll) {
                         onReturnToOpener(tab)
                     }
+                    .allowsHitTesting(tab.url != nil && tab.loadError == nil)
                     if tab.url == nil {
                         StartPage(open: onOpenURL)
-                            .contentShape(.rect)
-                            .clipped()
-                            .padding(insets)
+                            .safeAreaPadding(insets)
+                            .contentShape(.interaction, StartPageTouchArea(insets: insets))
                     } else if let error = tab.loadError {
                         PageErrorView(
                             error: error,
@@ -2009,6 +2006,16 @@ private struct ActivePageView: View {
                 )
             }
         }
+    }
+}
+
+// Let tiles scroll behind the glass without taking taps or long presses there.
+private struct StartPageTouchArea: Shape {
+    let insets: EdgeInsets
+
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY + insets.top, width: rect.width,
+                    height: max(0, rect.height - insets.top - insets.bottom)))
     }
 }
 
@@ -2354,7 +2361,6 @@ private struct BrowserKeyboardShortcuts: View {
 }
 
 private struct ClassicToolbarView: View {
-    @Binding var morePresented: Bool
     @Environment(BrowserStore.self) private var store
     let onBack: () -> Void
     let onOpenBookmarks: () -> Void
@@ -2424,7 +2430,6 @@ private struct ClassicToolbarView: View {
             Spacer(minLength: 0)
 
             BrowserMoreMenu(
-                morePresented: $morePresented,
                 isCircleGlass: false,
                 onNewTab: onNewTab,
                 onOpenSwitcher: onOpenTabs,
@@ -2450,7 +2455,6 @@ private struct ClassicToolbarView: View {
 }
 
 private struct BrowserMoreMenu: View {
-    @Binding var morePresented: Bool
     @Environment(BrowserStore.self) private var store
     let isCircleGlass: Bool
     let onNewTab: () -> Void
@@ -2459,90 +2463,61 @@ private struct BrowserMoreMenu: View {
 
     private var tab: BrowserTab? { store.activeTab }
 
-    @ScaledMetric private var rowHeight: CGFloat = 48
-    @State private var contentHeight: CGFloat = 0
-
     var body: some View {
-        let button = Button { morePresented = true } label: {
+        let menu = Menu {
+            if let tab, let url = tab.url {
+                PageQuickActions(tab: tab, url: url)
+            }
+            Section {
+                Button(action: onNewTab) { Label(store.privateMode ? "New Private Tab" : "New Tab", systemImage: "plus") }
+                Button(action: onOpenSwitcher) {
+                    Label("Show All Tabs (\(store.visibleTabs.count))", systemImage: "square.on.square")
+                }
+                Toggle(isOn: Binding(get: { store.privateMode }, set: { on in withAnimation(.smooth) { store.setPrivateMode(on) } })) {
+                    Label("Private Browsing", systemImage: "hand.raised")
+                }
+            }
+            Section {
+                Button { onOpenSheet(.library) } label: { Label("Library", systemImage: "books.vertical") }
+                if store.downloads.runningCount > 0 {
+                    Button { onOpenSheet(.downloads) } label: {
+                        Label("Downloads (\(store.downloads.runningCount))", systemImage: "arrow.down.circle")
+                    }
+                }
+            }
+            if let tab, tab.url != nil {
+                Section {
+                    Button {
+                        tab.stopInspecting()
+                        tab.findOnPage()
+                    } label: { Label("Find on Page", systemImage: "text.magnifyingglass") }
+                    Button { onOpenSheet(.pageMenu) } label: { Label("Page Options", systemImage: "slider.horizontal.3") }
+                }
+            }
+            if !store.extensions.enabled.isEmpty {
+                Section {
+                    ExtensionActions()
+                }
+            }
+            Section {
+                Button { onOpenSheet(.settings) } label: { Label("Settings", systemImage: "gearshape") }
+            }
+        } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 17, weight: .semibold))
                 .frame(width: 48, height: 48)
-                .contentShape(.rect)
+                .contentShape(.circle)
         }
+        .menuOrder(.fixed)
         .buttonStyle(.plain)
         .accessibilityLabel("More")
-        .popover(isPresented: $morePresented, arrowEdge: .bottom) {
-            menuContent
-                .presentationCompactAdaptation(.popover)
-                .presentationBackgroundInteraction(.disabled)
-        }
 
         if isCircleGlass {
-            button
+            menu
                 .glassEffect(.regular.interactive(), in: .circle)
                 .anchorPreference(key: DownloadDotAnchorKey.self, value: .bounds) { store.downloads.runningCount > 0 ? $0 : nil }
         } else {
-            button
-        }
-    }
-
-    private var menuContent: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 0) {
-                    if let tab, let url = tab.url {
-                        PageQuickActions(tab: tab, url: url, presented: $morePresented)
-                            .frame(minHeight: rowHeight)
-                        Divider()
-                    }
-                    row(store.privateMode ? "New Private Tab" : "New Tab", "plus", action: onNewTab)
-                    row("Show All Tabs (\(store.visibleTabs.count))", "square.on.square", action: onOpenSwitcher)
-                    row("Private Browsing", store.privateMode ? "hand.raised.fill" : "hand.raised") {
-                        withAnimation(.smooth) { store.setPrivateMode(!store.privateMode) }
-                    }
-                    .accessibilityValue(store.privateMode ? "On" : "Off")
-                    Divider()
-                    row("Library", "books.vertical") { onOpenSheet(.library) }
-                    if store.downloads.runningCount > 0 {
-                        row("Downloads (\(store.downloads.runningCount))", "arrow.down.circle") { onOpenSheet(.downloads) }
-                    }
-                    if let tab, tab.url != nil {
-                        Divider()
-                        row("Find on Page", "text.magnifyingglass") {
-                            tab.stopInspecting()
-                            tab.findOnPage()
-                        }
-                        row("Page Options", "slider.horizontal.3") { onOpenSheet(.pageMenu) }
-                    }
-                    if !store.extensions.enabled.isEmpty {
-                        Divider()
-                        ExtensionActions(presented: $morePresented, rowHeight: rowHeight)
-                    }
-                }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(idealHeight: contentHeight > 0 ? contentHeight : rowHeight * 6, maxHeight: contentHeight > 0 ? contentHeight : nil)
-            Divider()
-            row("Settings", "gearshape") { onOpenSheet(.settings) }
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .buttonStyle(.plain)
-        .multilineTextAlignment(.leading)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 6)
-        .frame(width: 290)
-        .scrollEdgeEffectStyle(.soft, for: .all)
-    }
-
-    private func row(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
-        Button {
-            morePresented = false
-            action()
-        } label: {
-            Label(title, systemImage: icon)
-                .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
-                .contentShape(.rect)
+            menu
         }
     }
 }
@@ -2551,31 +2526,25 @@ private struct PageQuickActions: View {
     @Environment(BrowserStore.self) private var store
     let tab: BrowserTab
     let url: URL
-    @Binding var presented: Bool
 
     var body: some View {
         let bookmarked = store.bookmarks.isBookmarked(url)
         let favorite = store.bookmarks.isFavorite(url)
         let inReadingList = store.readingList.contains(url)
-        HStack(spacing: 0) {
+        ControlGroup {
             Button {
-                presented = false
                 store.bookmarks.toggleBookmark(title: tab.title, url: url)
                 store.showToast(bookmarked ? "Removed Bookmark" : "Bookmarked")
             } label: {
                 Label(bookmarked ? "Bookmarked" : "Bookmark", systemImage: bookmarked ? "bookmark.fill" : "bookmark")
             }
-            Spacer(minLength: 0)
             Button {
-                presented = false
                 store.bookmarks.toggleFavorite(title: tab.title, url: url)
                 store.showToast(favorite ? "Removed from Favorites" : "Added to Favorites")
             } label: {
                 Label(favorite ? "Favorited" : "Favorite", systemImage: favorite ? "star.fill" : "star")
             }
-            Spacer(minLength: 0)
             Button {
-                presented = false
                 if inReadingList {
                     store.readingList.remove(url: url)
                     store.showToast("Removed from Reading List")
@@ -2585,39 +2554,28 @@ private struct PageQuickActions: View {
             } label: {
                 Label(inReadingList ? "In Reading List" : "Read Later", systemImage: "eyeglasses")
             }
-            Spacer(minLength: 0)
             ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 8)
-        .controlSize(.large)
-        .frame(maxWidth: .infinity)
     }
 }
 
 private struct ExtensionActions: View {
-    @Binding var presented: Bool
-    let rowHeight: CGFloat
     @Environment(BrowserStore.self) private var store
 
     var body: some View {
         ForEach(store.extensions.enabled) { item in
             Button {
-                presented = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { store.extensions.performAction(item) }
             } label: {
                 Label {
                     Text(item.name)
                 } icon: {
                     if let icon = store.extensions.action(for: item)?.icon(for: CGSize(width: 24, height: 24)) ?? item.icon {
-                        Image(uiImage: icon).resizable().scaledToFit().frame(width: 22, height: 22)
+                        Image(uiImage: icon)
                     } else {
                         Image(systemName: "puzzlepiece.extension")
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
-                .contentShape(.rect)
             }
         }
     }
