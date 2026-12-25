@@ -150,6 +150,20 @@ private final class PillMotion {
     var pinnedTab: BrowserTab?
     var pinnedNeighbor: BrowserTab?
     @ObservationIgnored var commitToken = 0
+    @ObservationIgnored private var suppressTapUntil: ContinuousClock.Instant?
+
+    var isTapSuppressed: Bool {
+        if let until = suppressTapUntil {
+            return ContinuousClock.now < until
+        }
+        return false
+    }
+
+    func suppressTap(for duration: Duration = .milliseconds(300)) {
+        let deadline = ContinuousClock.now + duration
+        if let current = suppressTapUntil, current >= deadline { return }
+        suppressTapUntil = deadline
+    }
 
     func resetCommit() {
         commitToken += 1
@@ -552,6 +566,7 @@ struct BrowserView: View {
                 let axis = dragAxis
                 dragAxis = .none
                 gestureOwner = .none
+                pillMotion.suppressTap()
                 if axis == .vertical {
                     switcherMotion.settle(open: false, reduceMotion: reduceMotion)
                 } else if axis == .horizontal {
@@ -770,9 +785,11 @@ struct BrowserView: View {
                     gestureOwner = .bar
                     dragAxis = .vertical
                     dragStart = CGPoint(x: dx, y: dy)
+                    pillMotion.suppressTap()
                     beginLift()
                 }
                 if dragAxis == .vertical {
+                    pillMotion.suppressTap()
                     updateLift(translationY: dy - dragStart.y)
                 }
             }
@@ -781,6 +798,7 @@ struct BrowserView: View {
                 let startY = dragStart.y
                 dragAxis = .none
                 gestureOwner = .none
+                pillMotion.suppressTap()
                 endLift(predictedY: value.predictedEndTranslation.height - startY)
             }
     }
@@ -971,14 +989,33 @@ struct BrowserView: View {
         store.privateMode ? .regular.tint(.indigo.opacity(0.35)).interactive() : .regular.interactive()
     }
 
+    private var canTriggerPillTap: Bool {
+        dragAxis == .none &&
+        !pillGestureActive &&
+        !barGestureActive &&
+        pillMotion.pinnedTab == nil &&
+        pillMotion.dragX == 0 &&
+        !pillMotion.isTapSuppressed
+    }
+
     private var addressPill: some View {
         AddressPillContent(
             store: store,
             motion: pillMotion,
             pillWidth: pillWidth,
             labelFor: label(for:),
-            onEdit: beginEditing,
-            onPageMenu: { sheet = .pageMenu }
+            onEdit: {
+                guard canTriggerPillTap else { return }
+                beginEditing()
+            },
+            onPageMenu: {
+                guard canTriggerPillTap else { return }
+                sheet = .pageMenu
+            },
+            onReload: {
+                guard canTriggerPillTap else { return }
+                if tab?.isLoading == true { tab?.webView.stopLoading() } else { tab?.retryLoad() }
+            }
         )
         .frame(maxWidth: .infinity)
         .frame(height: 48)
@@ -987,7 +1024,7 @@ struct BrowserView: View {
         .glassEffect(pillGlass, in: .capsule)
         .overlay(alignment: .bottom) { ProgressLineView(tab: tab) }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pillWidth = $0 }
-        .simultaneousGesture(tabSwipe)
+        .highPriorityGesture(tabSwipe)
         .contextMenu {
             if let tab, let url = tab.url {
                 Button { UIPasteboard.general.url = url; store.showToast("Copied Link") } label: {
@@ -1058,6 +1095,7 @@ struct BrowserView: View {
             .updating($pillGestureActive) { _, state, _ in state = true }
             .onChanged { value in
                 guard gestureOwner == .none || gestureOwner == .pill else { return }
+                pillMotion.suppressTap()
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if dragAxis == .none {
@@ -1085,6 +1123,7 @@ struct BrowserView: View {
                 }
             }
             .onEnded { value in
+                pillMotion.suppressTap()
                 guard gestureOwner == .pill else { return }
                 let axis = dragAxis
                 let start = dragStart
@@ -2132,6 +2171,7 @@ private struct AddressPillContent: View {
     let labelFor: (BrowserTab?) -> String
     var onEdit: () -> Void = {}
     var onPageMenu: () -> Void = {}
+    var onReload: () -> Void = {}
 
     var body: some View {
         let dragX = motion.dragX
@@ -2140,7 +2180,7 @@ private struct AddressPillContent: View {
         let showsNewTab = dragX < 0 && neighbor == nil && active?.url != nil
         let stride = pillWidth + 16
         ZStack {
-            pillLabel(for: active, interactive: dragX == 0)
+            pillLabel(for: active, interactive: dragX == 0 && motion.pinnedTab == nil)
                 .offset(x: dragX)
             if dragX != 0, neighbor != nil || showsNewTab {
                 pillLabel(for: neighbor, interactive: false)
@@ -2194,9 +2234,7 @@ private struct AddressPillContent: View {
             .accessibilityHint("Double tap to enter an address or search")
             .accessibilityHidden(!interactive)
             if interactive, hasURL {
-                Button {
-                    if tab?.isLoading == true { tab?.webView.stopLoading() } else { tab?.retryLoad() }
-                } label: {
+                Button(action: onReload) {
                     Image(systemName: tab?.isLoading == true ? "xmark" : "arrow.clockwise")
                         .font(.footnote.weight(.semibold))
                         .frame(width: 40, height: 48)
