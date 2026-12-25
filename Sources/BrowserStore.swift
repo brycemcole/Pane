@@ -158,6 +158,7 @@ final class BrowserStore: NSObject {
     func handleMemoryWarning() {
         TabPreviewCache.clearMemory()
         FaviconCache.clearMemory()
+        FeedCache.clearMemory()
         MediaLoader.clearMemory()
         SiteInfoStore.shared.clearMemory()
         translationCache.trimMemory()

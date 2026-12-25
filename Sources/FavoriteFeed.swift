@@ -56,7 +56,7 @@ nonisolated struct FeedItem: Codable {
     let pageTitle: String?
 }
 
-private struct FeedSnapshot: Codable {
+fileprivate struct FeedSnapshot: Codable {
     let source: URL
     let mode: FeedMode
     let model: String?
@@ -82,6 +82,211 @@ enum FeedStorage {
         for file in files where !keep.contains(file.lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
         }
+        Task { @MainActor in
+            FeedCache.prune(in: support, keepingFeedIDs: keep)
+        }
+    }
+}
+
+@MainActor
+enum FeedCache {
+    static let readerVersion = 7
+    private static let freshDuration: TimeInterval = 900
+    private static let emptyFreshDuration: TimeInterval = 300
+    private static let failureCooldown: TimeInterval = 300
+
+    struct RefreshResult {
+        let items: [FeedItem]
+        let notice: String?
+    }
+
+    private struct FailureRecord {
+        let date: Date
+        let message: String
+    }
+
+    private struct ActiveRefresh {
+        let requestKey: String
+        let task: Task<RefreshResult?, Never>
+    }
+
+    private static var snapshots: [String: FeedSnapshot?] = [:]
+    private static var failures: [String: FailureRecord] = [:]
+    private static var inFlight: [String: ActiveRefresh] = [:]
+    private static let thumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 80
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
+    static func clearMemory() {
+        snapshots.removeAll()
+        failures.removeAll()
+        thumbnails.removeAllObjects()
+    }
+
+    static func cachedThumbnail(for path: String) -> UIImage? {
+        thumbnails.object(forKey: path as NSString)
+    }
+
+    static func storeThumbnail(_ image: UIImage, for path: String) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        thumbnails.setObject(image, forKey: path as NSString, cost: cost)
+    }
+
+    static func prune(in support: URL, keepingFeedIDs keep: Set<String>) {
+        let prefix = support.appending(path: "FavoriteFeeds").path + "/"
+        for key in Array(snapshots.keys) where key.hasPrefix(prefix) {
+            let id = String(key.dropFirst(prefix.count)).split(separator: "/").first.map(String.init) ?? ""
+            if !keep.contains(id) {
+                snapshots.removeValue(forKey: key)
+                failures.removeValue(forKey: key)
+                inFlight.removeValue(forKey: key)?.task.cancel()
+            }
+        }
+        for key in Array(inFlight.keys) where key.hasPrefix(prefix) {
+            let id = String(key.dropFirst(prefix.count)).split(separator: "/").first.map(String.init) ?? ""
+            if !keep.contains(id) {
+                inFlight.removeValue(forKey: key)?.task.cancel()
+            }
+        }
+    }
+
+    fileprivate static func snapshot(folder: URL, source: URL) -> FeedSnapshot? {
+        let key = folder.path
+        let stored: FeedSnapshot?
+        if let entry = snapshots[key] {
+            stored = entry
+        } else {
+            let file = folder.appending(path: "items.json")
+            let decoded = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(FeedSnapshot.self, from: $0) }
+            snapshots[key] = decoded
+            stored = decoded
+        }
+        guard let stored, stored.source == source, stored.readerVersion == readerVersion else { return nil }
+        return stored
+    }
+
+    fileprivate static func isFresh(_ snapshot: FeedSnapshot, mode: FeedMode, model: String?) -> Bool {
+        guard snapshot.mode == mode, snapshot.model == model else { return false }
+        let maxAge = snapshot.items.isEmpty ? emptyFreshDuration : freshDuration
+        return Date.now.timeIntervalSince(snapshot.date) < maxAge
+    }
+
+    static func recentFailure(for requestKey: String) -> String? {
+        guard let record = failures[requestKey] else { return nil }
+        guard Date.now.timeIntervalSince(record.date) < failureCooldown else {
+            failures.removeValue(forKey: requestKey)
+            return nil
+        }
+        return record.message
+    }
+
+    static func isRefreshing(folder: URL, requestKey: String) -> Bool {
+        inFlight[folder.path]?.requestKey == requestKey
+    }
+
+    static func refresh(
+        folder: URL,
+        source: URL,
+        mode: FeedMode,
+        useChatGPT: Bool,
+        model: String,
+        requestKey: String,
+        force: Bool
+    ) async -> RefreshResult? {
+        let folderKey = folder.path
+        let selectionModel = useChatGPT ? model : nil
+        let existing = snapshot(folder: folder, source: source)
+        let fallbackItems = existing?.items ?? []
+
+        if let active = inFlight[folderKey] {
+            if active.requestKey == requestKey {
+                return await active.task.value
+            }
+            active.task.cancel()
+            inFlight.removeValue(forKey: folderKey)
+        }
+
+        if !force, let existing {
+            if isFresh(existing, mode: mode, model: selectionModel) {
+                return RefreshResult(items: existing.items, notice: existing.notice)
+            }
+            if existing.mode == mode, existing.model == selectionModel,
+               let recentError = recentFailure(for: requestKey) {
+                return RefreshResult(items: existing.items, notice: recentError)
+            }
+        }
+
+        let file = folder.appending(path: "items.json")
+        let task = Task<RefreshResult?, Never> {
+            defer {
+                if inFlight[folderKey]?.requestKey == requestKey {
+                    inFlight.removeValue(forKey: folderKey)
+                }
+            }
+            do {
+                let candidates = try await FeedReader.read(source, forChatGPT: useChatGPT)
+                try Task.checkCancellation()
+                let selected: [FeedItem]
+                if useChatGPT && !candidates.isEmpty {
+                    do {
+                        selected = try await FeedReader.choose(candidates, site: source.host() ?? "", model: model, mode: mode)
+                    } catch {
+                        if Task.isCancelled { return nil }
+                        let errorMessage = fallbackItems.isEmpty
+                            ? "ChatGPT couldn’t select items. Check Settings or retry."
+                            : "ChatGPT couldn’t select items. Showing saved items."
+                        failures[requestKey] = FailureRecord(date: .now, message: errorMessage)
+                        return RefreshResult(items: fallbackItems, notice: errorMessage)
+                    }
+                } else {
+                    selected = await FeedReader.localSelection(candidates)
+                }
+                try Task.checkCancellation()
+                var notice: String?
+                if selected.isEmpty {
+                    notice = useChatGPT && !candidates.isEmpty
+                        ? "No picks this time."
+                        : "No items found. Try pinning a collection or news page."
+                }
+                let newItems = Array((mode == .shuffle ? selected.shuffled() : selected).prefix(4))
+                let snapshot = FeedSnapshot(source: source, mode: mode, model: selectionModel,
+                                            date: .now, items: newItems, notice: notice, readerVersion: readerVersion)
+                failures.removeValue(forKey: requestKey)
+                snapshots[folderKey] = snapshot
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try JSONEncoder().encode(snapshot).write(to: file, options: [.atomic, .completeFileProtection])
+                    let keep = Set(newItems.compactMap(\.image).map { FeedThumbnail.filename($0) })
+                    for image in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                        where image.pathExtension == "jpg" && !keep.contains(image.lastPathComponent) {
+                        try? FileManager.default.removeItem(at: image)
+                    }
+                } catch {
+                    notice = "Couldn’t save these items on this device."
+                }
+                return RefreshResult(items: newItems, notice: notice)
+            } catch {
+                if Task.isCancelled { return nil }
+                let errorMessage: String
+                if FeedReader.subredditFeed(source) != nil {
+                    errorMessage = fallbackItems.isEmpty
+                        ? "Couldn’t load public Reddit posts. Try again later."
+                        : "Couldn’t refresh Reddit. Showing saved posts."
+                } else {
+                    errorMessage = fallbackItems.isEmpty
+                        ? "Couldn’t load this page. Try again."
+                        : "Couldn’t update. Showing saved items."
+                }
+                failures[requestKey] = FailureRecord(date: .now, message: errorMessage)
+                return RefreshResult(items: fallbackItems, notice: errorMessage)
+            }
+        }
+        inFlight[folderKey] = ActiveRefresh(requestKey: requestKey, task: task)
+        return await task.value
     }
 }
 
@@ -90,12 +295,17 @@ private struct FeedThumbnail: View {
     let folder: URL
     let side: CGFloat
     @State private var image: UIImage?
+    @State private var loadedPath: String?
     @State private var failed = false
 
     var body: some View {
+        let file = folder.appending(path: Self.filename(url))
+        let path = file.path
+        let displayed = (loadedPath == path ? image : nil) ?? FeedCache.cachedThumbnail(for: path)
+
         ZStack {
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill()
+            if let displayed {
+                Image(uiImage: displayed).resizable().scaledToFill()
             } else if failed {
                 Image(systemName: "photo").foregroundStyle(.secondary)
             }
@@ -104,18 +314,25 @@ private struct FeedThumbnail: View {
         .background(.quaternary)
         .clipShape(.rect(cornerRadius: 18))
         .accessibilityHidden(true)
-        .task(id: url) {
-            let file = folder.appending(path: Self.filename(url))
+        .task(id: path) {
+            if let hit = FeedCache.cachedThumbnail(for: path) {
+                image = hit
+                loadedPath = path
+                failed = false
+                return
+            }
             let targetFolder = folder
             let targetURL = url
             failed = false
-            image = nil
+            if loadedPath != path { image = nil }
             let cached: UIImage? = await Task.detached(priority: .utility) {
-                UIImage(contentsOfFile: file.path)
+                UIImage(contentsOfFile: path)
             }.value
             guard !Task.isCancelled else { return }
             if let cached {
+                FeedCache.storeThumbnail(cached, for: path)
                 image = cached
+                loadedPath = path
                 return
             }
             do {
@@ -144,7 +361,9 @@ private struct FeedThumbnail: View {
                 }.value
                 try Task.checkCancellation()
                 guard let decoded else { throw URLError(.cannotDecodeContentData) }
+                FeedCache.storeThumbnail(decoded, for: path)
                 image = decoded
+                loadedPath = path
             } catch {
                 if !Task.isCancelled { failed = true }
             }
@@ -231,12 +450,25 @@ struct FavoriteFeed: View {
     @State private var translations: [String: String] = [:]
     @State private var items: [FeedItem] = []
     @State private var message: String?
+    @State private var loadedKey: String?
     @State private var loading = false
     @State private var revision = 0
-    @State private var completedRevision = 0
 
     @Environment(BrowserStore.self) private var store
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var currentFolder: URL {
+        FeedStorage.directory(for: bookmark.id)
+    }
+
+    private var selectionModel: String? {
+        useChatGPT ? model : nil
+    }
+
+    private var requestKey: String {
+        "\(currentFolder.path)|\(bookmark.url)|\(mode)|\(selectionModel ?? "")"
+    }
 
     private func knownEnglish(_ title: String) -> String? {
         if ["muji.com", "www.muji.com"].contains(bookmark.url.host()),
@@ -246,7 +478,7 @@ struct FavoriteFeed: View {
         return store.translationCache["feed-en\n" + title]
     }
 
-    private var pending: [String: [String]] {
+    private func pending(for items: [FeedItem]) -> [String: [String]] {
         var groups: [String: [String]] = [:]
         for title in Set([bookmark.displayName] + items.map(\.title)) {
             if knownEnglish(title) == nil, let language = FeedEnglish.language(title) {
@@ -262,12 +494,12 @@ struct FavoriteFeed: View {
         return bookmark.url.host() ?? "Website"
     }
 
-    private var gallery: Bool {
+    private func isGallery(_ items: [FeedItem]) -> Bool {
         items.filter { $0.image != nil }.count >= 2 && !typeSize.isAccessibilitySize
     }
 
     private func thumbnail(_ url: URL, side: CGFloat) -> some View {
-        FeedThumbnail(url: url, folder: FeedStorage.directory(for: bookmark.id), side: side)
+        FeedThumbnail(url: url, folder: currentFolder, side: side)
     }
 
     private func caption(_ item: FeedItem) -> some View {
@@ -281,6 +513,14 @@ struct FavoriteFeed: View {
     }
 
     var body: some View {
+        let folder = currentFolder
+        let key = requestKey
+        let cached = FeedCache.snapshot(folder: folder, source: bookmark.url)
+        let exactMatch = cached.map { $0.mode == mode && $0.model == selectionModel } ?? false
+        let currentItems = (loadedKey == key ? items : nil) ?? cached?.items ?? []
+        let currentMessage = (loadedKey == key ? message : nil) ?? (exactMatch ? (FeedCache.recentFailure(for: key) ?? cached?.notice) : nil)
+        let isRefreshing = (loadedKey == key ? loading : FeedCache.isRefreshing(folder: folder, requestKey: key))
+
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Button { open(bookmark.url) } label: {
@@ -306,11 +546,11 @@ struct FavoriteFeed: View {
                 HStack(spacing: 0) {
                     Button { revision += 1 } label: {
                         ZStack {
-                            Image(systemName: mode == .shuffle ? "shuffle" : "arrow.clockwise").opacity(loading ? 0 : 1)
-                            if loading { ProgressView().controlSize(.small) }
+                            Image(systemName: mode == .shuffle ? "shuffle" : "arrow.clockwise").opacity(isRefreshing ? 0 : 1)
+                            if isRefreshing { ProgressView().controlSize(.small) }
                         }.frame(width: 44, height: 44)
                     }
-                    .disabled(loading)
+                    .disabled(isRefreshing)
                     .accessibilityLabel(mode == .shuffle ? "Shuffle picks" : "Refresh feed")
                     FeedMenu(title: bookmark.title, url: bookmark.url, inline: true)
                 }
@@ -318,13 +558,13 @@ struct FavoriteFeed: View {
                 .font(.body.weight(.medium))
                 .glassEffect(.regular, in: .capsule)
             }
-            if let message {
-                Text(message).font(.subheadline).foregroundStyle(.secondary)
+            if let currentMessage {
+                Text(currentMessage).font(.subheadline).foregroundStyle(.secondary)
             }
-            if gallery {
+            if isGallery(currentItems) {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 12) {
-                        ForEach(items, id: \.url) { item in
+                        ForEach(currentItems, id: \.url) { item in
                             Button { open(item.url) } label: {
                                 VStack(alignment: .leading, spacing: 8) {
                                     if let image = item.image {
@@ -341,10 +581,10 @@ struct FavoriteFeed: View {
                 .scrollTargetBehavior(.viewAligned)
                 .scrollIndicators(.hidden)
                 .scrollClipDisabled()
-            } else if !items.isEmpty {
+            } else if !currentItems.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(items, id: \.url) { item in
-                        if item.url != items.first?.url { Divider() }
+                    ForEach(currentItems, id: \.url) { item in
+                        if item.url != currentItems.first?.url { Divider() }
                         Button { open(item.url) } label: {
                             HStack(spacing: 12) {
                                 if let image = item.image { thumbnail(image, side: 64) }
@@ -360,75 +600,61 @@ struct FavoriteFeed: View {
             }
         }
         .background {
-            if !loading {
-                FeedTranslation(groups: pending, translations: $translations)
-                    .id([bookmark.displayName] + items.map(\.title))
+            if !isRefreshing {
+                FeedTranslation(groups: pending(for: currentItems), translations: $translations)
+                    .id([bookmark.displayName] + currentItems.map(\.title))
                     .allowsHitTesting(false)
             }
         }
-        .task(id: "\(bookmark.url)|\(mode)|\(useChatGPT)|\(model)|\(revision)") {
-            let folder = FeedStorage.directory(for: bookmark.id)
-            let file = folder.appending(path: "items.json")
+        .task(id: "\(key)|\(revision)") {
+            let folder = currentFolder
             let selectionModel = useChatGPT ? model : nil
-            message = nil
-            loading = false
-            items = []
-            if let data = try? Data(contentsOf: file),
-               let saved = try? JSONDecoder().decode(FeedSnapshot.self, from: data),
-               saved.source == bookmark.url, saved.readerVersion == 7,
-               saved.mode == mode, saved.model == selectionModel {
-                items = saved.items
-                if revision == completedRevision,
-                   Date.now.timeIntervalSince(saved.date) < (saved.items.isEmpty ? 300 : 900) {
-                    message = saved.notice
+            let cached = FeedCache.snapshot(folder: folder, source: bookmark.url)
+            let force = revision > 0
+            let exact = cached.map { $0.mode == mode && $0.model == selectionModel } ?? false
+
+            // Keep previously loaded items visible while checking or refreshing.
+            let initialItems = cached?.items ?? []
+            let initialMessage = exact ? (FeedCache.recentFailure(for: key) ?? cached?.notice) : nil
+            if loadedKey != key {
+                items = initialItems
+                message = initialMessage
+                loadedKey = key
+            }
+
+            if !force, let cached {
+                if FeedCache.isFresh(cached, mode: mode, model: selectionModel) {
+                    items = cached.items
+                    message = cached.notice
+                    loading = false
+                    return
+                }
+                if exact, let recentError = FeedCache.recentFailure(for: key) {
+                    items = cached.items
+                    message = recentError
+                    loading = false
                     return
                 }
             }
-            completedRevision = revision
+
             loading = true
-            defer { if !Task.isCancelled { loading = false } }
-            do {
-                let candidates = try await FeedReader.read(bookmark.url, forChatGPT: useChatGPT)
-                try Task.checkCancellation()
-                let selected: [FeedItem]
-                if useChatGPT && !candidates.isEmpty {
-                    do {
-                        selected = try await FeedReader.choose(candidates, site: bookmark.url.host() ?? "", model: model, mode: mode)
-                    } catch {
-                        try Task.checkCancellation()
-                        message = items.isEmpty ? "ChatGPT couldn’t select items. Check Settings or retry." : "ChatGPT couldn’t select items. Showing saved items."
-                        return
-                    }
-                } else {
-                    selected = await FeedReader.localSelection(candidates)
-                }
-                try Task.checkCancellation()
-                if selected.isEmpty {
-                    message = useChatGPT && !candidates.isEmpty ? "No picks this time." : "No items found. Try pinning a collection or news page."
-                }
-                items = Array((mode == .shuffle ? selected.shuffled() : selected).prefix(4))
-                let snapshot = FeedSnapshot(source: bookmark.url, mode: mode, model: selectionModel,
-                                            date: .now, items: items, notice: message)
-                do {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    try JSONEncoder().encode(snapshot).write(to: file, options: [.atomic, .completeFileProtection])
-                    let keep = Set(items.compactMap(\.image).map { FeedThumbnail.filename($0) })
-                    for image in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-                        where image.pathExtension == "jpg" && !keep.contains(image.lastPathComponent) {
-                        try? FileManager.default.removeItem(at: image)
-                    }
-                } catch {
-                    message = "Couldn’t save these items on this device."
-                }
-            } catch {
-                if !Task.isCancelled {
-                    if FeedReader.subredditFeed(bookmark.url) != nil {
-                        message = items.isEmpty ? "Couldn’t load public Reddit posts. Try again later." : "Couldn’t refresh Reddit. Showing saved posts."
-                    } else {
-                        message = items.isEmpty ? "Couldn’t load this page. Try again." : "Couldn’t update. Showing saved items."
-                    }
+            let result = await FeedCache.refresh(
+                folder: folder,
+                source: bookmark.url,
+                mode: mode,
+                useChatGPT: useChatGPT,
+                model: model,
+                requestKey: key,
+                force: force
+            )
+            guard !Task.isCancelled else { return }
+            if let result {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    items = result.items
+                    message = result.notice
                 }
             }
+            loading = false
         }
     }
 }
