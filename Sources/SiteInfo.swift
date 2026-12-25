@@ -22,16 +22,23 @@ nonisolated struct SiteInfo: Codable, Sendable {
 @Observable
 final class SiteInfoStore {
     static let shared = SiteInfoStore()
+    private static let headlineTTL: TimeInterval = 3600
+    private static let emptyKnownFeedCooldown: TimeInterval = 900
+    private static let fallbackTTL: TimeInterval = 6 * 3600
+
     private(set) var infos: [String: SiteInfo] = [:]
-    @ObservationIgnored private var inflight: Set<String> = []
-    @ObservationIgnored private let baseDir = URL.cachesDirectory.appending(path: "SiteInfo", directoryHint: .isDirectory)
+    @ObservationIgnored private var diskCache: [String: SiteInfo?] = [:]
+    @ObservationIgnored private var inflight: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.bryce.pane.siteInfo", qos: .utility)
 
-    private init() { try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true) }
+    private init() {}
 
     private func profileDir(for profileID: UUID?) -> URL {
-        let folder = (profileID ?? ProfileStorage.originalID).uuidString
-        return baseDir.appending(path: folder, directoryHint: .isDirectory)
+        Paths.support(for: profileID).appending(path: "SiteInfo", directoryHint: .isDirectory)
+    }
+
+    private func diskKey(_ key: String, profileID: UUID?) -> String {
+        "\((profileID ?? ProfileStorage.originalID).uuidString)|\(key)"
     }
 
     private func key(_ url: URL) -> String {
@@ -47,16 +54,34 @@ final class SiteInfoStore {
         profileDir(for: profileID).appending(path: "\(key).json")
     }
 
-    func info(for url: URL) -> SiteInfo? { infos[key(url)] }
+    private func cached(for k: String, profileID: UUID?) -> SiteInfo? {
+        let cacheKey = diskKey(k, profileID: profileID)
+        if let entry = diskCache[cacheKey] { return entry }
+        let cacheFile = file(k, profileID: profileID)
+        let decoded = (try? Data(contentsOf: cacheFile)).flatMap { try? JSONDecoder().decode(SiteInfo.self, from: $0) }
+        diskCache[cacheKey] = decoded
+        return decoded
+    }
+
+    func info(for url: URL) -> SiteInfo? {
+        let profileID = ProfileStorage.activeID
+        let k = key(url)
+        guard !k.isEmpty else { return nil }
+        return infos[k] ?? cached(for: k, profileID: profileID)
+    }
 
     func clearMemory() {
         infos.removeAll()
+        diskCache.removeAll()
+        for task in inflight.values { task.cancel() }
         inflight.removeAll()
     }
 
     func clearAll(profileID: UUID?) {
-        infos.removeAll()
-        inflight.removeAll()
+        let prefix = "\((profileID ?? ProfileStorage.originalID).uuidString)|"
+        if profileID == ProfileStorage.activeID { infos.removeAll() }
+        for k in Array(diskCache.keys) where k.hasPrefix(prefix) { diskCache.removeValue(forKey: k) }
+        for k in Array(inflight.keys) where k.hasPrefix(prefix) { inflight.removeValue(forKey: k)?.cancel() }
         let dir = profileDir(for: profileID)
         ioQueue.async {
             try? FileManager.default.removeItem(at: dir)
@@ -67,38 +92,54 @@ final class SiteInfoStore {
         guard Self.isSafePublicHTTPURL(url) else { return }
         let profileID = ProfileStorage.activeID
         let k = key(url)
-        guard !k.isEmpty, !inflight.contains(k) else { return }
+        guard !k.isEmpty else { return }
+        let cacheKey = diskKey(k, profileID: profileID)
+        guard inflight[cacheKey] == nil else { return }
         let cacheFile = file(k, profileID: profileID)
-        if infos[k] == nil {
-            let cached: SiteInfo? = await Task.detached(priority: .utility) {
-                guard let data = try? Data(contentsOf: cacheFile) else { return nil }
-                return try? JSONDecoder().decode(SiteInfo.self, from: data)
-            }.value
-            guard profileID == ProfileStorage.activeID else { return }
-            if let cached { infos[k] = cached }
-        }
-        let ttl: TimeInterval = (infos[k]?.headlines.isEmpty == false || Self.hasKnownFeed(url)) ? 900 : 6 * 3600
-        if let existing = infos[k],
-           existing.linkReaderVersion == 1,
-           !(existing.headlines.isEmpty && Self.hasKnownFeed(url)),
-           Date.now.timeIntervalSince(existing.fetched) < ttl { return }
-        inflight.insert(k)
-        defer { inflight.remove(k) }
-
-        var info = await Self.loadSiteInfo(url)
-        guard profileID == ProfileStorage.activeID else { return }
-        if info.headlines.isEmpty, let previous = infos[k], !previous.headlines.isEmpty {
-            info.headlines = previous.headlines
-            info.headlineURLs = previous.headlineURLs
-            if info.description == nil { info.description = previous.description }
-        }
-        infos[k] = info
-        let snapshot = info
-        ioQueue.async {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                safeWrite(data, to: cacheFile)
+        let existing = infos[k] ?? cached(for: k, profileID: profileID)
+        if let existing {
+            if infos[k] == nil { infos[k] = existing }
+            let isEmptyKnownFeed = existing.headlines.isEmpty && Self.hasKnownFeed(url)
+            let ttl: TimeInterval
+            if isEmptyKnownFeed {
+                ttl = Self.emptyKnownFeedCooldown
+            } else if !existing.headlines.isEmpty || Self.hasKnownFeed(url) {
+                ttl = Self.headlineTTL
+            } else {
+                ttl = Self.fallbackTTL
+            }
+            if existing.linkReaderVersion == 1,
+               Date.now.timeIntervalSince(existing.fetched) < ttl {
+                return
             }
         }
+        let dir = cacheFile.deletingLastPathComponent()
+        let task = Task { [weak self] in
+            defer { self?.inflight.removeValue(forKey: cacheKey) }
+            var info = await Self.loadSiteInfo(url)
+            guard !Task.isCancelled, let self, profileID == ProfileStorage.activeID else { return }
+            if info.headlines.isEmpty, let previous = self.infos[k] ?? existing, !previous.headlines.isEmpty {
+                info.headlines = previous.headlines
+                info.headlineURLs = previous.headlineURLs
+            }
+            if info.description == nil, let previous = self.infos[k] ?? existing {
+                info.description = previous.description
+            }
+            if info.imageURL == nil, let previous = self.infos[k] ?? existing {
+                info.imageURL = previous.imageURL
+            }
+            self.diskCache[cacheKey] = info
+            self.infos[k] = info
+            let snapshot = info
+            self.ioQueue.async {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if let data = try? JSONEncoder().encode(snapshot) {
+                    safeWrite(data, to: cacheFile)
+                }
+            }
+        }
+        inflight[cacheKey] = task
+        await task.value
     }
 
     private nonisolated static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"
