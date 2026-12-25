@@ -877,6 +877,7 @@ final class BrowserStore: NSObject {
         stopAllTracers()
         endClearOnExitBackgroundTask()
         history.flush()
+        activeTab?.markInteractionStateDirty()
         saveSession()
         bookmarks.lockAll()
         downloads.lockAll()
@@ -1026,6 +1027,7 @@ final class BrowserStore: NSObject {
             }
         case .active:
             pruneExpiredTabs()
+            activeTab?.ensureLoadedAfterForeground()
             Task { await refreshNetShieldIfNeeded() }
             downloads.resumeInterrupted()
             downloads.resumeCompressions()

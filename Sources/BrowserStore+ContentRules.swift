@@ -22,7 +22,9 @@ extension BrowserStore {
             for list in lists { controller.add(list) }
         }
         ruleLists = lists
-        await NetShield.pruneStale()
+        Task.detached(priority: .utility) {
+            await NetShield.pruneStale()
+        }
     }
 
     func refreshNetShieldIfNeeded() async {

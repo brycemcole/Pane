@@ -779,7 +779,10 @@ enum ContentRules {
         var activeMap = UserDefaults.standard.dictionary(forKey: activeByProfileKey) as? [String: String] ?? [:]
         activeMap[profileKey] = identifier
         UserDefaults.standard.set(activeMap, forKey: activeByProfileKey)
-        await pruneStale(keeping: Set(activeMap.values))
+        let keep = Set(activeMap.values)
+        Task(priority: .utility) {
+            await pruneStale(keeping: keep)
+        }
         return list
     }
 

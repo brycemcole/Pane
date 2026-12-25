@@ -239,7 +239,10 @@ final class ExtensionManager: NSObject {
             if loadIntoController && record.enabled {
                 try controller.load(context)
                 if webExtension.hasBackgroundContent {
-                    try? await context.loadBackgroundContent()
+                    Task { [weak item] in
+                        try? await context.loadBackgroundContent()
+                        item?.problems = (context.webExtension.errors + context.errors).map(\.localizedDescription)
+                    }
                 }
             }
             item.problems = (webExtension.errors + context.errors).map(\.localizedDescription)
