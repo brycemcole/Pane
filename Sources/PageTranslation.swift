@@ -30,28 +30,51 @@ final class PageTranslationCache {
     private var totalPhraseCount = 0
     private var isDirty = false
     private var isLoaded = false
+    private var isLoadingFromDisk = false
     private var generation = 0
     private var saveTask: Task<Void, Never>?
     private var loadWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(persistedTo fileURL: URL? = nil) {
         self.fileURL = fileURL
-        if let fileURL {
-            let expectedGeneration = generation
-            Self.ioQueue.async { [weak self] in
-                let loaded = Self.readFromDisk(url: fileURL)
-                Task { @MainActor [weak self] in
-                    self?.finishLoad(loaded, expectedGeneration: expectedGeneration)
-                }
-            }
-        } else {
+        if fileURL == nil {
             isLoaded = true
         }
     }
 
+    private func startLoadIfNeeded() {
+        guard !isLoaded, !isLoadingFromDisk, let fileURL else { return }
+        isLoadingFromDisk = true
+        let expectedGeneration = generation
+        Self.ioQueue.async { [weak self] in
+            let loaded = Self.readFromDisk(url: fileURL)
+            Task { @MainActor [weak self] in
+                self?.finishLoad(loaded, expectedGeneration: expectedGeneration)
+            }
+        }
+    }
+
+    func trimMemory() {
+        flush()
+        guard fileURL != nil else { return }
+        generation &+= 1
+        isLoaded = false
+        isLoadingFromDisk = false
+        phrases.removeAll()
+        feed.removeAll()
+        siteLanguages.removeAll()
+        sitePhrases.removeAll()
+        hostOrder.removeAll()
+        totalPhraseCount = 0
+    }
+
     subscript(key: String) -> String? {
-        get { feed[key] }
+        get {
+            startLoadIfNeeded()
+            return feed[key]
+        }
         set {
+            startLoadIfNeeded()
             guard let value = newValue, !value.isEmpty else { return }
             if feed[key] == value { return }
             feed[key] = value
@@ -65,6 +88,7 @@ final class PageTranslationCache {
 
     func waitUntilLoaded() async {
         if isLoaded { return }
+        startLoadIfNeeded()
         await withCheckedContinuation { continuation in
             if isLoaded {
                 continuation.resume()
@@ -222,6 +246,7 @@ final class PageTranslationCache {
 
     private func finishLoad(_ loaded: StoredTranslationCache?, expectedGeneration: Int) {
         guard generation == expectedGeneration else { return }
+        isLoadingFromDisk = false
         let hadInMemoryWrites = !phrases.isEmpty || !feed.isEmpty || !siteLanguages.isEmpty || !sitePhrases.isEmpty
         if let loaded {
             var mergedPhrases = loaded.phrases
@@ -439,7 +464,7 @@ struct PageTranslation: View {
         let entries = cache
         await entries.waitUntilLoaded()
         do {
-            let initialHost = PageTranslationCache.normalizedHost(tab.webView.url?.host())
+            let initialHost = PageTranslationCache.normalizedHost(tab.loadedWebView?.url?.host() ?? tab.url?.host())
             var expectedSource = entries.language(forHost: initialHost)
             var preloadDict: [String: String] = [:]
             var preloadPattern = ""
@@ -451,6 +476,39 @@ struct PageTranslation: View {
                     preloadPattern = PageTranslationCache.sourceScriptPattern(for: source, target: target) ?? ""
                 } else {
                     expectedSource = nil
+                }
+            }
+
+            // Fast lightweight probe before installing a MutationObserver so English pages
+            // never pay for observer setup or teardown.
+            if preloadDict.isEmpty {
+                var probeAttempts = 0
+                while !Task.isCancelled {
+                    guard let probe = try await script(Self.lightweightProbe) as? [String: Any] else { return }
+                    let sample = probe["sample"] as? String ?? ""
+                    let isLoading = probe["loading"] as? Bool ?? false
+                    let letterCount = sample.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+                    if letterCount == 0 || (isLoading && letterCount < 24) {
+                        if probeAttempts >= 3 { return }
+                        probeAttempts += 1
+                        _ = try await script(Self.waitDOMReady)
+                        continue
+                    }
+                    if let detected = NLLanguageRecognizer.dominantLanguage(for: sample) {
+                        let isJapanese = detected.rawValue.hasPrefix("zh") &&
+                            sample.range(of: #"[\p{Script=Hiragana}\p{Script=Katakana}]"#, options: .regularExpression) != nil
+                        let code = isJapanese ? "ja" : detected.rawValue
+                        if Locale.Language(identifier: code).languageCode == target.languageCode {
+                            if isLoading && probeAttempts < 2 {
+                                probeAttempts += 1
+                                _ = try await script(Self.waitDOMReady)
+                                continue
+                            }
+                            if !Task.isCancelled { tab.hasTranslation = false }
+                            return
+                        }
+                    }
+                    break
                 }
             }
 
@@ -569,10 +627,13 @@ struct PageTranslation: View {
                     configuration = makeConfiguration(source: source, target: target, strategy: supported)
                     return
                 } else {
+                    _ = try? await script("globalThis.translator?.restore()")
+                    if !Task.isCancelled { tab.hasTranslation = false }
                     return
                 }
             }
         } catch {
+            _ = try? await script("globalThis.translator?.restore()")
             if !Task.isCancelled { tab.store?.showToast("Couldn’t read page text") }
         }
     }
@@ -912,6 +973,41 @@ struct PageTranslation: View {
         }
     }
 
+    private static let waitDOMReady = #"""
+    if (document.readyState === 'loading') {
+        await new Promise(resolve => {
+            const timer = setTimeout(done, 1500);
+            function done() {
+                clearTimeout(timer);
+                document.removeEventListener('DOMContentLoaded', done);
+                resolve();
+            }
+            document.addEventListener('DOMContentLoaded', done, { once: true });
+        });
+    } else {
+        await new Promise(resolve => setTimeout(resolve, 350));
+    }
+    """#
+
+    private static let lightweightProbe = #"""
+    if (!document.body) return { sample: '', loading: document.readyState === 'loading' };
+    const excluded = 'script,style,noscript,textarea,pre,code,kbd,samp,svg,math,[translate="no"],.notranslate';
+    const hasLetters = s => /\p{L}/u.test(s);
+    const parts = [];
+    let total = 0;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode() && parts.length < 180 && total < 4000) {
+        const node = walker.currentNode;
+        const parent = node.parentElement;
+        if (!parent || parent.isContentEditable || parent.closest(excluded)) continue;
+        const raw = node.data;
+        if (!hasLetters(raw)) continue;
+        parts.push(raw);
+        total += raw.length + 1;
+    }
+    return { sample: parts.join(' ').slice(0, 4000), loading: document.readyState === 'loading' };
+    """#
+
     // Keep references in an isolated world. Never replace elements or overwrite a site's newer edits.
     private static let install = #"""
     if (!document.body) {
@@ -936,6 +1032,7 @@ struct PageTranslation: View {
         let scriptRe = null;
         let dirty = true;
         let wake = null;
+        let wakeTimer = null;
         let microQueued = false;
         let addedRoots = new Set();
         let dictChanged = false;
@@ -943,6 +1040,14 @@ struct PageTranslation: View {
         const norm = s => s.replace(/\s+/g, ' ').trim();
         const hasLetters = s => /\p{L}/u.test(s);
         const needsTranslate = s => scriptRe ? scriptRe.test(s) : hasLetters(s);
+
+        function scheduleWake() {
+            if (!wake || wakeTimer !== null) return;
+            wakeTimer = setTimeout(() => {
+                wakeTimer = null;
+                wake?.();
+            }, 300);
+        }
 
         function pruneSaved() {
             for (const [node, entry] of saved) {
@@ -1020,23 +1125,29 @@ struct PageTranslation: View {
 
         const observer = new MutationObserver(records => {
             let sawChange = false;
+            const trackRoots = phraseDict.size > 0;
             for (const r of records) {
                 if (r.type === 'childList') {
                     if (r.addedNodes.length) {
                         sawChange = true;
-                        for (const node of r.addedNodes) {
-                            if (node.nodeType === 1 || node.nodeType === 3) addedRoots.add(node);
+                        if (trackRoots && addedRoots.size < 500) {
+                            for (const node of r.addedNodes) {
+                                if (node.nodeType === 1 || node.nodeType === 3) {
+                                    addedRoots.add(node);
+                                    if (addedRoots.size >= 500) break;
+                                }
+                            }
                         }
                     }
                 } else if (saved.get(r.target)?.output !== r.target.data) {
                     sawChange = true;
-                    if (r.target.nodeType === 3) addedRoots.add(r.target);
+                    if (trackRoots && r.target.nodeType === 3 && addedRoots.size < 500) addedRoots.add(r.target);
                 }
             }
             if (sawChange) {
                 dirty = true;
                 scheduleDictFlush();
-                wake?.();
+                scheduleWake();
             }
         });
         observer.observe(document, { subtree: true, childList: true, characterData: true });
@@ -1129,14 +1240,14 @@ struct PageTranslation: View {
                         writes.push([node, node.data, mapped]);
                         continue;
                     }
+                    let priority = 2;
+                    let dist = 0;
                     let rect = rectCache.get(parent);
-                    if (!rect) {
+                    if (!rect && rectCache.size < 150) {
                         rect = parent.getBoundingClientRect();
                         rectCache.set(parent, rect);
                     }
-                    let priority = 2;
-                    let dist = 0;
-                    if (rect.width > 0 || rect.height > 0) {
+                    if (rect && (rect.width > 0 || rect.height > 0)) {
                         if (rect.bottom >= -80 && rect.top <= vh + 240 && rect.right >= 0 && rect.left <= vw + 80) {
                             priority = 0;
                             dist = rect.top < 0 ? 0 : rect.top;
@@ -1201,6 +1312,10 @@ struct PageTranslation: View {
             },
             restore() {
                 observer.disconnect();
+                if (wakeTimer !== null) {
+                    clearTimeout(wakeTimer);
+                    wakeTimer = null;
+                }
                 wake?.();
                 for (const [node, { input, output }] of saved) {
                     if (node.isConnected && node.data === output) node.data = input;

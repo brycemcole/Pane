@@ -440,27 +440,35 @@ enum Scripts {
       const box = (el) => (el && el.getBoundingClientRect ? el.getBoundingClientRect() : null);
       const size = (el) => { const r = box(el); return r ? r.width * r.height : 0 };
       const covers = (el, video) => { const v = size(video); return v > 0 && size(el) >= 0.5 * v };
-      const collectVideos = () => {
-        const found = Array.from(document.querySelectorAll('video'));
-        if (found.length) return found;
-        const walk = (root) => root.querySelectorAll('*').forEach((el) => {
-          if (!el.shadowRoot) return;
-          found.push(...el.shadowRoot.querySelectorAll('video'));
-          walk(el.shadowRoot);
-        });
-        walk(document);
+      const collectVideos = (stack) => {
+        const direct = document.getElementsByTagName('video');
+        if (direct.length) return Array.from(direct);
+        const found = [];
+        const visited = new Set();
+        const walkShadow = (root) => {
+          if (!root || visited.has(root)) return;
+          visited.add(root);
+          root.querySelectorAll('video').forEach((v) => found.push(v));
+          for (const el of root.elementsFromPoint ? root.elementsFromPoint(startX, startY) : []) {
+            if (el.shadowRoot) walkShadow(el.shadowRoot);
+          }
+        };
+        for (const el of stack) {
+          if (el.shadowRoot) walkShadow(el.shadowRoot);
+        }
         return found;
       };
-      const videoByRect = (x, y) => {
-        const hits = collectVideos().filter((v) => {
+      const videoByRect = (x, y, stack) => {
+        const hits = collectVideos(stack).filter((v) => {
           const r = v.getBoundingClientRect();
           return r.width > 40 && r.height > 40 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
         });
         return hits.length ? hits[hits.length - 1] : null;
       };
       const mediaAt = (x, y) => {
-        const pointVideo = videoByRect(x, y);
-        for (const el of document.elementsFromPoint(x, y)) {
+        const stack = document.elementsFromPoint(x, y);
+        const pointVideo = videoByRect(x, y, stack);
+        for (const el of stack) {
           if (el.tagName === 'IMG' && pointVideo && covers(el, pointVideo)) return pointVideo;
           if (el.tagName === 'IMG' && pointVideo && size(el) < 0.1 * size(pointVideo)) continue;
           if (el.tagName === 'VIDEO' || el.tagName === 'IMG') return el;
@@ -507,31 +515,58 @@ enum Scripts {
       // Always post directly through the isolated WKContentWorld message handler;
       // never relay through window.postMessage (which crosses into the untrusted .page world).
       const post = (info) => { try { window.webkit.messageHandlers.paneTouch.postMessage(info) } catch (err) {} };
-      let startX = 0, startY = 0, active = false;
+      let startX = 0, startY = 0, active = false, posted = false, holdTimer = null;
+      const clearHold = () => {
+        if (holdTimer !== null) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+      };
+      // Defer DOM inspection until the touch is held long enough to be a long press,
+      // so normal taps and scrolling avoid forced layout and IPC overhead.
       document.addEventListener('touchstart', (e) => {
+        clearHold();
         const t = e.touches[0];
         if (!t || e.touches.length > 1) {
           active = false;
-          post(null);
+          if (posted) {
+            posted = false;
+            post(null);
+          }
           return;
         }
         startX = t.clientX;
         startY = t.clientY;
         active = true;
-        post(describe(t.clientX, t.clientY));
+        posted = false;
+        const x = startX, y = startY;
+        holdTimer = setTimeout(() => {
+          holdTimer = null;
+          if (!active) return;
+          posted = true;
+          post(describe(x, y));
+        }, 120);
       }, { capture: true, passive: true });
       document.addEventListener('touchmove', (e) => {
         if (!active) return;
         const t = e.touches[0];
         if (!t || Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
           active = false;
-          post({ cancelSnapshot: true });
+          clearHold();
+          if (posted) {
+            posted = false;
+            post({ cancelSnapshot: true });
+          }
         }
       }, { capture: true, passive: true });
       const endTouch = () => {
         if (!active) return;
         active = false;
-        post({ cancelSnapshot: true });
+        clearHold();
+        if (posted) {
+          posted = false;
+          post({ cancelSnapshot: true });
+        }
       };
       document.addEventListener('touchend', endTouch, { capture: true, passive: true });
       document.addEventListener('touchcancel', endTouch, { capture: true, passive: true });

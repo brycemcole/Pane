@@ -1,4 +1,5 @@
 import UniformTypeIdentifiers
+import ImageIO
 import PhotosUI
 import AVFoundation
 import SwiftUI
@@ -42,7 +43,20 @@ private struct SearchThumbnail: View {
             image = nil
             guard let url, let (data, _) = try? await ProfileStorage.anonymousNetwork.data(from: url),
                   !Task.isCancelled else { return }
-            image = UIImage(data: data)
+            let decoded: UIImage? = await Task.detached(priority: .utility) {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 96,
+                ]
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                    return UIImage(data: data)
+                }
+                return UIImage(cgImage: cg)
+            }.value
+            if !Task.isCancelled { image = decoded }
         }
     }
 }
@@ -467,7 +481,7 @@ struct BrowserView: View {
                 queuedAction = nil
                 sheet = nil
                 askTab = nil
-                if let root = tab?.webView.window?.rootViewController, root.presentedViewController != nil {
+                if let root = tab?.loadedWebView?.window?.rootViewController, root.presentedViewController != nil {
                     root.dismiss(animated: false)
                 }
                 pageKeyboardVisible = false
@@ -487,6 +501,7 @@ struct BrowserView: View {
             } else {
                 compactBar = false
                 pageKeyboardVisible = false
+                store.releaseInactiveTabSnapshots()
             }
         }
         .onChange(of: canCompactBar) { if !canCompactBar { compactBar = false } }
@@ -552,7 +567,7 @@ struct BrowserView: View {
               sheet == nil,
               !switcherMotion.isPresented,
               !store.isLocked,
-              let window = tab?.webView.window,
+              let window = tab?.loadedWebView?.window,
               window.rootViewController?.presentedViewController == nil,
               let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
               !frame.isNull, !frame.isEmpty else {
@@ -722,7 +737,7 @@ struct BrowserView: View {
     }
 
     private func closeSwitcher() {
-        switcherMotion.requestHighRefresh(in: tab?.webView.window?.windowScene)
+        switcherMotion.requestHighRefresh(in: tab?.loadedWebView?.window?.windowScene)
         compactBar = false
         pageKeyboardVisible = false
         dragAxis = .none
@@ -772,7 +787,7 @@ struct BrowserView: View {
 
     private func beginLift() {
         resetPillSwipe()
-        switcherMotion.requestHighRefresh(in: tab?.webView.window?.windowScene)
+        switcherMotion.requestHighRefresh(in: tab?.loadedWebView?.window?.windowScene)
         slidePageTransition = false
         if compactBar { compactBar = false }
         if let tab, tab.url == nil {
@@ -786,7 +801,7 @@ struct BrowserView: View {
     private func captureStartPage(_ tab: BrowserTab) {
         // Favorites sits above WebKit. Keep only the visible preview in memory.
         guard !store.isLocked, store.toast == nil, scenePhase == .active, !switcherMotion.isPresented,
-              let window = tab.webView.window, window.rootViewController?.presentedViewController == nil,
+              let window = tab.loadedWebView?.window, window.rootViewController?.presentedViewController == nil,
               !window.bounds.isEmpty else { return }
         let size = window.bounds.size
         let topCrop = store.settings.tabBarStyle == .top ? window.safeAreaInsets.top + topBarHeight : window.safeAreaInsets.top
@@ -1705,12 +1720,31 @@ nonisolated enum FaviconCache {
     nonisolated(unsafe) private static let memory: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 250
+        cache.totalCostLimit = 8 * 1024 * 1024
         return cache
     }()
+
+    static func clearMemory() {
+        memory.removeAllObjects()
+    }
 
     static func cached(for host: String) -> UIImage? {
         guard !host.isEmpty else { return nil }
         return memory.object(forKey: host as NSString)
+    }
+
+    private static func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
     }
 
     @concurrent static func load(host: String) async -> UIImage? {
@@ -1726,10 +1760,12 @@ nonisolated enum FaviconCache {
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               data.count <= 512 * 1024,
-              let image = UIImage(data: data) else {
+              let image = downsample(data, maxPixel: 128) else {
             return nil
         }
-        memory.setObject(image, forKey: host as NSString)
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        memory.setObject(image, forKey: host as NSString, cost: cost)
         return image
     }
 }
@@ -1858,11 +1894,13 @@ struct WebViewContainer: UIViewRepresentable {
         private var offsetObservation: NSKeyValueObservation?
         private var lastY: CGFloat = 0
         private var travel: CGFloat = 0
+        private var lastReportedCompact: Bool?
 
         func track(_ scroll: UIScrollView?) {
             guard trackedScroll !== scroll else { return }
             offsetObservation?.invalidate()
             offsetObservation = nil
+            lastReportedCompact = nil
             trackedScroll?.panGestureRecognizer.removeTarget(self, action: #selector(pagePan(_:)))
             trackedScroll = scroll
             scroll?.panGestureRecognizer.addTarget(self, action: #selector(pagePan(_:)))
@@ -1879,7 +1917,10 @@ struct WebViewContainer: UIViewRepresentable {
             let offset = scroll.contentOffset.y
             if bottom - top <= 56 || offset <= top + 2 {
                 travel = 0
-                container?.onScroll(false)
+                if lastReportedCompact != false {
+                    lastReportedCompact = false
+                    container?.onScroll(false)
+                }
             }
         }
 
@@ -1898,7 +1939,10 @@ struct WebViewContainer: UIViewRepresentable {
             let offset = scroll.contentOffset.y
             guard bottom - top > 56, offset > top + 2 else {
                 travel = 0
-                container?.onScroll(false)
+                if lastReportedCompact != false {
+                    lastReportedCompact = false
+                    container?.onScroll(false)
+                }
                 return
             }
             let delta = lastY - y
@@ -1909,7 +1953,9 @@ struct WebViewContainer: UIViewRepresentable {
             if travel * delta < 0 { travel = 0 }
             travel += delta
             if travel >= 26 || travel <= -10 {
-                container?.onScroll(travel > 0)
+                let compact = travel > 0
+                lastReportedCompact = compact
+                container?.onScroll(compact)
                 travel = 0
             }
         }
@@ -1931,7 +1977,9 @@ struct WebViewContainer: UIViewRepresentable {
             switch pan.state {
             case .began:
                 panGeneration &+= 1
-                backdrop.image = container.tab.opener?.snapshot ?? container.tab.opener?.startPageSnapshot
+                backdrop.image = container.tab.opener?.snapshot
+                    ?? container.tab.opener.flatMap { TabPreviewCache.image(for: $0.previewID) }
+                    ?? container.tab.opener?.startPageSnapshot
                 backdrop.contentMode = .scaleAspectFill
                 backdrop.clipsToBounds = true
                 backdrop.backgroundColor = .systemBackground
@@ -2281,10 +2329,18 @@ private struct LiftNeighbors: View {
     var body: some View {
         GeometryReader { proxy in
             ForEach([-1, 1], id: \.self) { direction in
-                if let image = store.adjacentTab(direction)?.snapshot {
+                if let neighbor = store.adjacentTab(direction),
+                   let image = neighbor.snapshot ?? TabPreviewCache.image(for: neighbor.previewID) {
                     TabSnapshot(image: image)
                         .clipShape(.rect(cornerRadius: 48, style: .continuous))
                         .offset(x: CGFloat(direction) * (proxy.size.width + 36))
+                }
+            }
+        }
+        .onAppear {
+            for direction in [-1, 1] {
+                if let neighbor = store.adjacentTab(direction) {
+                    store.loadPreviewIfNeeded(for: neighbor)
                 }
             }
         }

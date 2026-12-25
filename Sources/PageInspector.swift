@@ -64,8 +64,8 @@ extension BrowserStore {
 
     func setElementRules(_ selectors: [String], for host: String, isPrivate: Bool) {
         elementRules.set(selectors, for: host, isPrivate: isPrivate)
-        for tab in tabs where tab.isPrivate == isPrivate && tab.inspectionHost == host {
-            tab.applyElementRules()
+        for tab in tabs where tab.loadedWebView != nil && tab.isPrivate == isPrivate && tab.inspectionHost == host {
+            tab.applyElementRules(force: true)
         }
     }
 }
@@ -77,7 +77,7 @@ private final class ElementInspectorRelay: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let tab = store?.activeTab,
-              tab.webView === message.webView, let inspector = tab.inspector,
+              tab.loadedWebView === message.webView, let inspector = tab.inspector,
               inspector.host == tab.inspectionHost,
               let body = message.body as? [String: Any], body["token"] as? String == inspector.token else { return }
         let element: PageElement?
@@ -93,7 +93,7 @@ private final class ElementInspectorRelay: NSObject, WKScriptMessageHandler {
 
 extension BrowserTab {
     var inspectionHost: String? {
-        guard let url = webView.url, url.scheme == "http" || url.scheme == "https" else { return nil }
+        guard let url = loadedWebView?.url ?? url, url.scheme == "http" || url.scheme == "https" else { return nil }
         return url.host(percentEncoded: false)?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
     }
 
@@ -120,9 +120,11 @@ extension BrowserTab {
         runInspector("stop", arguments: ["token": inspector.token])
     }
 
-    func applyElementRules() {
-        guard let host = inspectionHost, let store else { return }
+    func applyElementRules(force: Bool = false) {
+        guard loadedWebView != nil, let host = inspectionHost, let store else { return }
         let selectors = store.elementRules.selectors(for: host, isPrivate: isPrivate)
+        guard force || !selectors.isEmpty || hasAppliedElementRules else { return }
+        hasAppliedElementRules = !selectors.isEmpty
         runInspector("apply", arguments: ["host": host, "selectors": selectors])
     }
 
