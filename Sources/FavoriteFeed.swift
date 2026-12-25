@@ -1,5 +1,6 @@
 import FoundationModels
 import CryptoKit
+import ImageIO
 import NaturalLanguage
 import Translation
 import SwiftUI
@@ -126,12 +127,19 @@ private struct FeedThumbnail: View {
                     throw URLError(.badServerResponse)
                 }
                 let decoded: UIImage? = await Task.detached(priority: .utility) {
-                    guard let photo = UIImage(data: data),
-                          let small = photo.preparingThumbnail(of: CGSize(width: 480, height: 480)) else {
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 480,
+                    ]
+                    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                          let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
                         return nil
                     }
+                    let small = UIImage(cgImage: cg)
                     try? FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-                    try? small.jpegData(compressionQuality: 0.86)?.write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
+                    try? small.jpegData(compressionQuality: 0.84)?.write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
                     return small
                 }.value
                 try Task.checkCancellation()
@@ -505,13 +513,13 @@ enum FeedReader {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let base = response.url, base.scheme == "https", data.count < 8_000_000 else { throw URLError(.badServerResponse) }
 
-        // Parse inert markup. Never load the site in the user's browser session.
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let parser = WKWebView(frame: .zero, configuration: config)
-        let result = try await parser.callAsyncJavaScript(script, arguments: [
-            "forChatGPT": forChatGPT, "source": String(decoding: data, as: UTF8.self), "base": base.absoluteString
-        ], in: nil, contentWorld: .defaultClient)
+        // Parse inert markup in a shared ephemeral parser WebView instead of spawning
+        // one WebContent process per feed simultaneously.
+        let result = try await FeedHTMLParser.shared.parse(
+            source: String(decoding: data, as: UTF8.self),
+            base: base.absoluteString,
+            forChatGPT: forChatGPT
+        )
         struct Page: Decodable { let items: [FeedItem]; let feed: URL? }
         guard let json = result as? String else { throw URLError(.cannotParseResponse) }
         let page = try JSONDecoder().decode(Page.self, from: Data(json.utf8))
@@ -759,5 +767,58 @@ enum FeedReader {
         guard indices.allSatisfy(items.indices.contains) else { throw URLError(.cannotParseResponse) }
         var seen = Set<Int>()
         return indices.filter { seen.insert($0).inserted }.map { items[$0] }
+    }
+}
+
+@MainActor
+private final class FeedHTMLParser {
+    static let shared = FeedHTMLParser()
+    private var webView: WKWebView?
+    private var idleTask: Task<Void, Never>?
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func parse(source: String, base: String, forChatGPT: Bool) async throws -> Any? {
+        while busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
+        idleTask?.cancel()
+        idleTask = nil
+        defer {
+            busy = false
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            } else {
+                scheduleTeardown()
+            }
+        }
+        try Task.checkCancellation()
+        let parser: WKWebView
+        if let existing = webView {
+            parser = existing
+        } else {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let created = WKWebView(frame: .zero, configuration: config)
+            webView = created
+            parser = created
+        }
+        return try await parser.callAsyncJavaScript(
+            FeedReader.script,
+            arguments: ["forChatGPT": forChatGPT, "source": source, "base": base],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+    }
+
+    private func scheduleTeardown() {
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled, let self, !self.busy else { return }
+            self.webView?.stopLoading()
+            self.webView = nil
+        }
     }
 }

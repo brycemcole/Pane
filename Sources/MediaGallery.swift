@@ -46,10 +46,24 @@ nonisolated enum MediaLoader {
         cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
-    nonisolated(unsafe) private static let durations = NSCache<NSString, NSNumber>()
-    nonisolated(unsafe) private static let fileInfos = NSCache<NSString, NSArray>()
+    nonisolated(unsafe) private static let durations: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 300
+        return cache
+    }()
+    nonisolated(unsafe) private static let fileInfos: NSCache<NSString, NSArray> = {
+        let cache = NSCache<NSString, NSArray>()
+        cache.countLimit = 300
+        return cache
+    }()
     private static let thumbGate = MediaGate(limit: 4)
     private static let durationGate = MediaGate(limit: 3)
+
+    static func clearMemory() {
+        images.removeAllObjects()
+        durations.removeAllObjects()
+        fileInfos.removeAllObjects()
+    }
 
     static func invalidate(_ url: URL) {
         for size in [120, 160, 480] {

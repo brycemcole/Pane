@@ -74,6 +74,10 @@ final class BrowserTab: NSObject, Identifiable {
     @ObservationIgnored private var captureNumber = 0
     @ObservationIgnored private var acceptedCapture = 0
     @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+    @ObservationIgnored var hasAppliedElementRules = false
+    @ObservationIgnored private var cachedInteractionState: Data?
+    @ObservationIgnored private var interactionStateDirty = false
+    @ObservationIgnored private var isHibernating = false
     private(set) var hasCommittedPage = false
     var progress: Double = 0
     var isLoading = false
@@ -156,6 +160,8 @@ final class BrowserTab: NSObject, Identifiable {
         self.url = url
         self.title = title
         pendingState = state
+        cachedInteractionState = state
+        interactionStateDirty = false
         needsRestore = true
     }
 
@@ -165,13 +171,88 @@ final class BrowserTab: NSObject, Identifiable {
         if let state = pendingState {
             webView.interactionState = state
             pendingState = nil
+            interactionStateDirty = false
             if webView.url == nil, let url { load(url) }
         } else if let url {
             load(url)
         }
     }
 
-    var sessionState: Data? { needsRestore ? pendingState : (webView.interactionState as? Data) }
+    func markInteractionStateDirty() {
+        if loadedWebView != nil {
+            interactionStateDirty = true
+        }
+    }
+
+    var sessionState: Data? {
+        if needsRestore { return pendingState }
+        guard let view = loadedWebView else { return cachedInteractionState }
+        if !interactionStateDirty, let cachedInteractionState { return cachedInteractionState }
+        let state = view.interactionState as? Data
+        cachedInteractionState = state
+        interactionStateDirty = false
+        return state
+    }
+
+    func hibernateIfEligible() async {
+        guard !isHibernating,
+              let view = loadedWebView,
+              let url,
+              !ExtensionManager.isExtensionURL(url),
+              inspector == nil,
+              view.cameraCaptureState == .none,
+              view.microphoneCaptureState == .none,
+              store?.activeTab !== self,
+              store?.downloads.hasActiveWebKitDownload(for: view) != true else { return }
+        isHibernating = true
+        defer { isHibernating = false }
+        let playbackState: WKMediaPlaybackState = await withCheckedContinuation { continuation in
+            view.requestMediaPlaybackState { state in
+                continuation.resume(returning: state)
+            }
+        }
+        guard playbackState != .playing,
+              loadedWebView === view,
+              store?.activeTab !== self,
+              inspector == nil,
+              view.cameraCaptureState == .none,
+              view.microphoneCaptureState == .none,
+              store?.downloads.hasActiveWebKitDownload(for: view) != true else { return }
+        let state = (view.interactionState as? Data) ?? cachedInteractionState
+        pendingState = state
+        cachedInteractionState = state
+        interactionStateDirty = false
+        needsRestore = true
+        hasCommittedPage = false
+        hasAppliedElementRules = false
+        isLoading = false
+        progress = 0
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        cancelPendingTouchSnapshot()
+        lastTouch = nil
+        touchRect = nil
+        menuSnapshot = nil
+        if !isPrivate { snapshot = nil }
+        startPageSnapshot = nil
+        observations.removeAll()
+        view.stopLoading()
+        view.pauseAllMediaPlayback(completionHandler: nil)
+        view.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.removeFromSuperview()
+        loadedWebView = nil
+    }
+
+    func releaseVolatileMemory(dropSnapshot: Bool) {
+        cancelPendingTouchSnapshot()
+        lastTouch = nil
+        touchRect = nil
+        menuSnapshot = nil
+        startPageSnapshot = nil
+        if dropSnapshot { snapshot = nil }
+    }
 
     var displayTitle: String {
         if !title.isEmpty { return title }
@@ -311,19 +392,20 @@ final class BrowserTab: NSObject, Identifiable {
 
     func captureSnapshot() {
         snapshotTask?.cancel()
-        guard hasCommittedPage, let url, webView.url == url, webView.window != nil,
+        guard hasCommittedPage, let url, let webView = loadedWebView, webView.url == url, webView.window != nil,
               !webView.bounds.isEmpty else { return }
         captureNumber += 1
         let number = captureNumber
         let id = previewID
         let config = WKSnapshotConfiguration()
-        config.snapshotWidth = NSNumber(value: min(webView.bounds.width, 540 / webView.traitCollection.displayScale))
+        config.snapshotWidth = NSNumber(value: min(webView.bounds.width, 400 / webView.traitCollection.displayScale))
         config.afterScreenUpdates = false
         webView.takeSnapshot(with: config) { [weak self] image, _ in
             guard let self, let image, self.previewID == id, self.acceptedCapture < number,
                   let store = self.store, store.tabs.contains(self) else { return }
             self.acceptedCapture = number
             self.snapshot = image
+            TabPreviewCache.set(image, for: id)
             if !self.isPrivate, !ExtensionManager.isExtensionURL(url), !store.settings.clearOnExit {
                 store.savePreview(image, id: id)
             }
@@ -385,12 +467,16 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     private func sync(_ changed: WKWebExtension.TabChangedProperties) {
+        guard let webView = loadedWebView else { return }
         let nextTitle = webView.title ?? ""
         if !needsRestore, (!nextTitle.isEmpty || hasCommittedPage), title != nextTitle { title = nextTitle }
         if let current = webView.url, url != current { url = current }
         if isLoading != webView.isLoading { isLoading = webView.isLoading }
         if !webView.isLoading { webView.scrollView.refreshControl?.endRefreshing() }
-        progress = webView.estimatedProgress
+        let nextProgress = webView.estimatedProgress
+        if nextProgress == 0 || nextProgress >= 1 || abs(progress - nextProgress) >= 0.01 {
+            if progress != nextProgress { progress = nextProgress }
+        }
         if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
         if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
         if changed.contains(.title), !isPrivate, let url = webView.url { store?.history.updateTitle(for: url, title: title) }
@@ -406,7 +492,7 @@ final class TouchRelay: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let tab = store?.tabs.first(where: { $0.webView === message.webView }) else { return }
+        guard let tab = store?.tabs.first(where: { $0.loadedWebView === message.webView }) else { return }
         if let dict = message.body as? [String: Any], dict["cancelSnapshot"] as? Bool == true {
             tab.cancelPendingTouchSnapshot()
             return
@@ -439,6 +525,9 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
             previewView = nil
             previewAnchor?.removeFromSuperview()
             previewAnchor = nil
+            menuSnapshot = nil
+            touchSnapshot = nil
+            touchSnapshotRect = nil
             return
         }
         animator.addCompletion { [weak self] in
@@ -446,6 +535,9 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
             self?.previewView = nil
             self?.previewAnchor?.removeFromSuperview()
             self?.previewAnchor = nil
+            self?.menuSnapshot = nil
+            self?.touchSnapshot = nil
+            self?.touchSnapshotRect = nil
         }
     }
 
@@ -487,6 +579,8 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
         touchSnapshotToken &+= 1
         touchSnapshotTask?.cancel()
         touchSnapshotTask = nil
+        touchSnapshot = nil
+        touchSnapshotRect = nil
     }
 
     func scheduleTouchSnapshot() {
@@ -496,20 +590,21 @@ extension BrowserTab: UIContextMenuInteractionDelegate {
         touchSnapshotTask = nil
         touchSnapshot = nil
         touchSnapshotRect = nil
-        guard let target = lastTouch,
+        guard let webView = loadedWebView,
+              let target = lastTouch,
               let rect = Self.previewRect(from: target, touchPoint: touchPoint, in: webView, isMainFrame: lastTouchIsMainFrame, mainViewportWidth: mainViewportWidth),
               rect.width > 1, rect.height > 1 else { return }
         touchRect = rect
-        // Defer snapshot capture so taps and scrolling never trigger WKWebView.takeSnapshot.
+        // JS already defers touch reporting by 120ms; wait briefly before snapshotting for long-press previews.
         touchSnapshotTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(160))
-            guard !Task.isCancelled, let self, self.touchSnapshotToken == token else { return }
-            let scroll = self.webView.scrollView
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled, let self, self.touchSnapshotToken == token, let webView = self.loadedWebView else { return }
+            let scroll = webView.scrollView
             guard !scroll.isDragging, !scroll.isDecelerating else { return }
             let config = WKSnapshotConfiguration()
             config.rect = rect
             config.snapshotWidth = NSNumber(value: Double(rect.width))
-            self.webView.takeSnapshot(with: config) { [weak self] image, _ in
+            webView.takeSnapshot(with: config) { [weak self] image, _ in
                 guard let self, self.touchSnapshotToken == token else { return }
                 self.touchSnapshot = image
                 self.touchSnapshotRect = rect
@@ -715,17 +810,18 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         hasCommittedPage = true
+        hasAppliedElementRules = false
+        interactionStateDirty = true
         loadError = nil
         snapshot = nil
         startPageSnapshot = nil
         cancelPendingTouchSnapshot()
         lastTouch = nil
         touchRect = nil
-        touchSnapshot = nil
-        touchSnapshotRect = nil
         isReaderMode = false
         pageChat = PageChat()
-        translationPage = UUID()
+        let scheme = webView.url?.scheme?.lowercased()
+        translationPage = (scheme == "http" || scheme == "https") ? UUID() : nil
         showOriginal = false
         hasTranslation = false
         stopInspecting()
@@ -737,6 +833,7 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loadError = nil
+        interactionStateDirty = true
         applyElementRules()
         if isMuted, !setPageMuted(true) {
             webView.callAsyncJavaScript("document.querySelectorAll('video, audio').forEach(el => { el.muted = true; });", arguments: [:], in: nil, in: .defaultClient) { _ in }

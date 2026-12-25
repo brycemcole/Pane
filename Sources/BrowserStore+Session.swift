@@ -1,4 +1,28 @@
+import ImageIO
 import UIKit
+
+nonisolated enum TabPreviewCache {
+    nonisolated(unsafe) private static let memory: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 24
+        cache.totalCostLimit = 20 * 1024 * 1024
+        return cache
+    }()
+
+    static func image(for id: UUID) -> UIImage? {
+        memory.object(forKey: id.uuidString as NSString)
+    }
+
+    static func set(_ image: UIImage, for id: UUID) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        memory.setObject(image, forKey: id.uuidString as NSString, cost: cost)
+    }
+
+    static func clearMemory() {
+        memory.removeAllObjects()
+    }
+}
 
 extension BrowserStore {
     nonisolated struct SavedTab: Codable, Sendable {
@@ -38,19 +62,34 @@ extension BrowserStore {
     }
 
     func savePreview(_ image: UIImage, id: UUID) {
+        TabPreviewCache.set(image, for: id)
         let directory = previewDirectory
         Self.sessionQueue.async {
-            guard let data = image.jpegData(compressionQuality: 0.76) else { return }
+            guard let data = image.jpegData(compressionQuality: 0.72) else { return }
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             safeWrite(data, to: directory.appending(path: id.uuidString))
         }
     }
 
-    private func restorePreview(_ id: UUID, for tab: BrowserTab) {
-        tab.previewID = id
+    func loadPreviewIfNeeded(for tab: BrowserTab) {
+        guard tab.snapshot == nil, !tab.isPrivate, tab.url != nil else { return }
+        let id = tab.previewID
+        if let cached = TabPreviewCache.image(for: id) {
+            tab.snapshot = cached
+            return
+        }
         let file = previewDirectory.appending(path: id.uuidString)
         Self.sessionQueue.async { [weak tab] in
-            guard let data = try? Data(contentsOf: file), let image = UIImage(data: data) else { return }
+            guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 600,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return }
+            let image = UIImage(cgImage: cg)
+            TabPreviewCache.set(image, for: id)
             Task { @MainActor [weak tab] in
                 guard let tab, tab.previewID == id, tab.snapshot == nil else { return }
                 tab.snapshot = image
@@ -61,7 +100,7 @@ extension BrowserStore {
     func scheduleSessionSave() {
         sessionSaveTask?.cancel()
         sessionSaveTask = Task {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
             saveSession()
         }
@@ -151,7 +190,7 @@ extension BrowserStore {
             tab.isPinned = saved.isPinned ?? false
             if let gid = saved.groupID, validGroupIDs.contains(gid) { tab.groupID = gid }
             if let accessed = saved.lastAccessed { tab.lastAccessed = accessed }
-            if let id = saved.previewID { restorePreview(id, for: tab) }
+            if let id = saved.previewID { tab.previewID = id }
             append(tab)
             extensions.controller.didOpenTab(tab)
         }

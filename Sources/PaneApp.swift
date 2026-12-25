@@ -1,6 +1,12 @@
 import SwiftUI
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Bound Foundation's shared URLCache so images and API responses don't grow RAM unbounded.
+        URLCache.shared = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
+        return true
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
         BackgroundDownloader.shared.eventsCompletion = completionHandler
         _ = BackgroundDownloader.shared.session

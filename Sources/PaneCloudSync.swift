@@ -111,8 +111,8 @@ private nonisolated struct SyncManifest: Codable, Sendable {
     var entries: [SyncPath: SyncVersion] = [:]
 }
 
-private nonisolated struct SyncJournal: Codable {
-    struct Entry: Codable {
+private nonisolated struct SyncJournal: Codable, Sendable {
+    struct Entry: Codable, Sendable {
         let local: String?
         let remote: SyncVersion
     }
@@ -233,13 +233,29 @@ final class PaneCloudSync {
     @ObservationIgnored private let zoneID = CKRecordZone.ID(zoneName: "PaneLibrary")
     @ObservationIgnored private let journalURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appending(path: "PaneCloudSync.json")
+    @ObservationIgnored private var cachedAccount: String?
+    @ObservationIgnored private var consecutiveFailures = 0
+    @ObservationIgnored private var pausePollingUntilReactivated = false
 
     func whileActive(_ profiles: ProfileManager) async {
-        try? await Task.sleep(for: .seconds(3))
+        pausePollingUntilReactivated = false
+        try? await Task.sleep(for: .seconds(5))
         while !Task.isCancelled {
             await sync(profiles)
-            try? await Task.sleep(for: .seconds(25))
+            if pausePollingUntilReactivated { return }
+            try? await Task.sleep(for: .seconds(nextPollDelay()))
         }
+    }
+
+    private func nextPollDelay() -> Double {
+        if consecutiveFailures > 0 {
+            return min(1200, 60 * pow(3, Double(min(consecutiveFailures - 1, 3))))
+        }
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical {
+            return 600
+        }
+        return 300
     }
 
     func sync(_ profiles: ProfileManager) async {
@@ -250,21 +266,36 @@ final class PaneCloudSync {
         do {
             if try await reconcile(profiles) {
                 lastSync = .now
+                consecutiveFailures = 0
+                pausePollingUntilReactivated = false
                 logger.notice("iCloud sync completed")
             }
         } catch is CancellationError {
         } catch let error as CKError {
+            consecutiveFailures += 1
             switch error.code {
-            case .quotaExceeded: message = "iCloud storage is full."
-            case .notAuthenticated: message = "Sign in to iCloud to sync Pane."
-            case .networkUnavailable, .networkFailure: message = "Waiting for an internet connection."
-            default: message = "iCloud sync couldn’t finish. Pane will retry."
+            case .quotaExceeded:
+                message = "iCloud storage is full."
+                pausePollingUntilReactivated = true
+            case .notAuthenticated:
+                cachedAccount = nil
+                message = "Sign in to iCloud to sync Pane."
+                pausePollingUntilReactivated = true
+            case .networkUnavailable, .networkFailure:
+                message = "Waiting for an internet connection."
+            default:
+                message = "iCloud sync couldn’t finish. Pane will retry."
             }
             logger.error("CloudKit sync failed with code \(error.errorCode)")
         } catch {
-            message = (error as? SyncError) == .accountChanged
-                ? "Sign in to the iCloud account previously used with Pane."
-                : "iCloud sync couldn’t finish. Pane will retry."
+            consecutiveFailures += 1
+            if (error as? SyncError) == .accountChanged {
+                cachedAccount = nil
+                pausePollingUntilReactivated = true
+                message = "Sign in to the iCloud account previously used with Pane."
+            } else {
+                message = "iCloud sync couldn’t finish. Pane will retry."
+            }
             let nsError = error as NSError
             logger.error("Sync failed with \(nsError.domain, privacy: .public) code \(nsError.code)")
         }
@@ -274,10 +305,17 @@ final class PaneCloudSync {
 
     private func reconcile(_ profiles: ProfileManager) async throws -> Bool {
         let container = CKContainer(identifier: "iCloud.com.bryce.pane")
-        guard try await container.accountStatus() == .available else { throw CKError(.notAuthenticated) }
-        let account = try await container.userRecordID().recordName
+        let account: String
+        if let cachedAccount {
+            account = cachedAccount
+        } else {
+            guard try await container.accountStatus() == .available else { throw CKError(.notAuthenticated) }
+            let fetched = try await container.userRecordID().recordName
+            cachedAccount = fetched
+            account = fetched
+        }
         let database = container.privateCloudDatabase
-        var journal = try loadJournal(account: account)
+        var journal = try await loadJournal(account: account)
         let manifestID = CKRecord.ID(recordName: "Library", zoneID: zoneID)
         let existing: CKRecord?
         do {
@@ -290,10 +328,13 @@ final class PaneCloudSync {
             existing = nil
         }
         var manifestRecord = existing ?? CKRecord(recordType: "PaneLibrary", recordID: manifestID)
-        var manifest = try existing.map { record in
+        var manifest: SyncManifest
+        if let record = existing {
             guard let url = (record["payload"] as? CKAsset)?.fileURL else { throw SyncError.invalidData }
-            return try JSONDecoder().decode(SyncManifest.self, from: Data(contentsOf: url))
-        } ?? SyncManifest()
+            manifest = try await Self.decodeManifest(at: url)
+        } else {
+            manifest = SyncManifest()
+        }
         guard manifest.version == 1, manifest.entries.keys.allSatisfy(\.valid) else { throw SyncError.invalidData }
 
         let local = try await snapshot(profiles)
@@ -393,7 +434,7 @@ final class PaneCloudSync {
                 let installed = try current(path, profiles)
                 journal.entries[path] = remote.map { SyncJournal.Entry(local: installed?.fingerprint, remote: $0) }
             }
-            try saveJournal(journal)
+            try await saveJournal(journal)
         }
         return true
     }
@@ -412,20 +453,35 @@ final class PaneCloudSync {
         CKRecord.ID(recordName: id.uuidString, zoneID: zoneID)
     }
 
-    private func loadJournal(account: String) throws -> SyncJournal {
-        if FileManager.default.fileExists(atPath: journalURL.path) {
-            let journal = try JSONDecoder().decode(SyncJournal.self, from: Data(contentsOf: journalURL))
+    @concurrent
+    private static func decodeManifest(at url: URL) async throws -> SyncManifest {
+        try JSONDecoder().decode(SyncManifest.self, from: Data(contentsOf: url))
+    }
+
+    @concurrent
+    private static func readJournal(at url: URL) async throws -> SyncJournal? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try JSONDecoder().decode(SyncJournal.self, from: Data(contentsOf: url))
+    }
+
+    @concurrent
+    private static func writeJournal(_ journal: SyncJournal, to url: URL) async throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try SyncFiles.encode(journal).write(to: url, options: SyncFiles.protection)
+    }
+
+    private func loadJournal(account: String) async throws -> SyncJournal {
+        if let journal = try await Self.readJournal(at: journalURL) {
             guard journal.account == account else { throw SyncError.accountChanged }
             return journal
         }
         let journal = SyncJournal(account: account)
-        try saveJournal(journal)
+        try await saveJournal(journal)
         return journal
     }
 
-    private func saveJournal(_ journal: SyncJournal) throws {
-        try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try SyncFiles.encode(journal).write(to: journalURL, options: SyncFiles.protection)
+    private func saveJournal(_ journal: SyncJournal) async throws {
+        try await Self.writeJournal(journal, to: journalURL)
     }
 
     private func snapshot(_ profiles: ProfileManager) async throws -> [SyncPath: SyncLocal] {

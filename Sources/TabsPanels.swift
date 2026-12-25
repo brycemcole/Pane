@@ -675,6 +675,7 @@ private struct PinnedTabChip: View {
 
 struct TabCard: View {
     static let previewAspect: CGFloat = 0.64
+    @Environment(BrowserStore.self) private var store
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -802,6 +803,9 @@ struct TabCard: View {
         .offset(x: dragX)
         .opacity(1 - min(abs(dragX) / 300, 0.75))
         .allowsHitTesting(!closing)
+        .task(id: tab.previewID) {
+            store.loadPreviewIfNeeded(for: tab)
+        }
         .gesture(TabClosePan(handle: swipeToClose))
         .contextMenu {
             if canPin {

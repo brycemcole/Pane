@@ -48,6 +48,8 @@ final class BrowserStore: NSObject {
     @ObservationIgnored private var isActivated = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored var sessionSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var tabTrimTask: Task<Void, Never>?
+    @ObservationIgnored private var systemObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored private var clearOnExitBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private let tabGroupsQueue = DispatchQueue(label: "com.bryce.pane.tabGroups", qos: .utility)
@@ -88,8 +90,90 @@ final class BrowserStore: NSObject {
         history.isHidden = { [bookmarks] in bookmarks.isHiddenInSearch($0) }
         extensions.store = self
         extensions.controller.didOpenWindow(self)
+        installSystemObservers()
         if !deferActivation {
             activateIfNeeded()
+        }
+    }
+
+    deinit {
+        for token in systemObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func installSystemObservers() {
+        let nc = NotificationCenter.default
+        systemObservers = [
+            nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleMemoryWarning() }
+            },
+            nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleTabTrim(immediate: true) }
+            },
+            nc.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleTabTrim(immediate: true) }
+            },
+        ]
+    }
+
+    private func liveWebViewBudget(forBackground: Bool = false) -> Int {
+        if forBackground { return 2 }
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical {
+            return 3
+        }
+        return 6
+    }
+
+    func scheduleTabTrim(immediate: Bool = false, limit: Int? = nil) {
+        tabTrimTask?.cancel()
+        let targetLimit = limit ?? liveWebViewBudget()
+        tabTrimTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.trimInactiveTabs(keepingAtMost: targetLimit)
+        }
+    }
+
+    private func trimInactiveTabs(keepingAtMost limit: Int) async {
+        let live = tabs.filter { $0.loadedWebView != nil }
+        guard live.count > limit else { return }
+        let protected = activeTab
+        let candidates = live
+            .filter { $0 !== protected }
+            .sorted { $0.lastAccessed < $1.lastAccessed }
+        var remaining = live.count
+        for tab in candidates {
+            guard remaining > limit, !Task.isCancelled else { break }
+            await tab.hibernateIfEligible()
+            if tab.loadedWebView == nil {
+                remaining -= 1
+            }
+        }
+    }
+
+    func handleMemoryWarning() {
+        TabPreviewCache.clearMemory()
+        FaviconCache.clearMemory()
+        MediaLoader.clearMemory()
+        SiteInfoStore.shared.clearMemory()
+        translationCache.trimMemory()
+        URLCache.shared.removeAllCachedResponses()
+        for tab in tabs {
+            tab.releaseVolatileMemory(dropSnapshot: tab !== activeTab)
+        }
+        scheduleTabTrim(immediate: true, limit: 1)
+    }
+
+    func releaseInactiveTabSnapshots() {
+        for tab in tabs {
+            tab.startPageSnapshot = nil
+            if tab !== activeTab, !tab.isPrivate {
+                tab.snapshot = nil
+            }
         }
     }
 
@@ -159,7 +243,7 @@ final class BrowserStore: NSObject {
             config = context.webViewConfiguration
         }
         let tab = BrowserTab(store: self, configuration: config ?? self.configuration(private: privateMode))
-        _ = tab.webView
+        if configuration != nil { _ = tab.webView }
         tab.opener = opener
         if !tab.isPrivate {
             tab.groupID = groupID ?? opener?.groupID ?? activeGroupID
@@ -168,6 +252,7 @@ final class BrowserStore: NSObject {
         extensions.controller.didOpenTab(tab)
         if let url { tab.load(url) }
         if activate || activeTab == nil { select(tab) }
+        scheduleTabTrim()
         return tab
     }
 
@@ -192,11 +277,13 @@ final class BrowserStore: NSObject {
         // Time spent on a tab counts as use, so leaving it must not look like days of neglect.
         previous?.lastAccessed = .now
         tab.lastAccessed = .now
+        previous?.markInteractionStateDirty()
         previous?.stopInspecting()
-        previous?.webView.findInteraction?.dismissFindNavigator()
+        previous?.loadedWebView?.findInteraction?.dismissFindNavigator()
         previous?.captureSnapshot()
         activeTab = tab
         scheduleSessionSave()
+        scheduleTabTrim()
         extensions.controller.didActivateTab(tab, previousActiveTab: previous)
     }
 
@@ -265,7 +352,7 @@ final class BrowserStore: NSObject {
         for tab in targets {
             guard let entry = close(tab) else { continue }
             if tab === previous { selectedID = entry.id }
-            closed.append((entry, tab.snapshot))
+            closed.append((entry, tab.snapshot ?? TabPreviewCache.image(for: tab.previewID)))
         }
         if activeTab == nil {
             if let next = mostRecentVisibleTab { select(next) } else { newTab() }
@@ -781,6 +868,12 @@ final class BrowserStore: NSObject {
         toastTask = nil
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
+        tabTrimTask?.cancel()
+        tabTrimTask = nil
+        for token in systemObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        systemObservers.removeAll()
         stopAllTracers()
         endClearOnExitBackgroundTask()
         history.flush()
@@ -824,6 +917,12 @@ final class BrowserStore: NSObject {
         toastTask = nil
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
+        tabTrimTask?.cancel()
+        tabTrimTask = nil
+        for token in systemObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        systemObservers.removeAll()
         stopAllTracers()
         endClearOnExitBackgroundTask()
         for tab in tabs {
@@ -891,6 +990,8 @@ final class BrowserStore: NSObject {
             translationCache.flush()
             suggestionCache.flush()
             saveSession()
+            releaseInactiveTabSnapshots()
+            scheduleTabTrim(immediate: true, limit: liveWebViewBudget(forBackground: true))
             if settings.appLock {
                 isLocked = true
                 unlockAttemptedInSession = false
@@ -1006,7 +1107,7 @@ extension BrowserStore: WKWebExtensionWindow {
     func windowType(for context: WKWebExtensionContext) -> WKWebExtension.WindowType { .normal }
     func windowState(for context: WKWebExtensionContext) -> WKWebExtension.WindowState { .fullscreen }
     func isPrivate(for context: WKWebExtensionContext) -> Bool { privateMode }
-    func screenFrame(for context: WKWebExtensionContext) -> CGRect { activeTab?.webView.window?.screen.bounds ?? .zero }
-    func frame(for context: WKWebExtensionContext) -> CGRect { activeTab?.webView.window?.bounds ?? .zero }
+    func screenFrame(for context: WKWebExtensionContext) -> CGRect { activeTab?.loadedWebView?.window?.screen.bounds ?? .zero }
+    func frame(for context: WKWebExtensionContext) -> CGRect { activeTab?.loadedWebView?.window?.bounds ?? .zero }
     func focus(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
 }

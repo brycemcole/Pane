@@ -173,23 +173,47 @@ enum PageInspectorScript {
             return isCurrent(input) && !!selector && selector === input.selector;
         }
 
-        window.addEventListener("pointerdown", beginPick, true);
-        window.addEventListener("pointerup", pick, true);
-        window.addEventListener("pointercancel", cancelPick, true);
-        window.addEventListener("touchstart", suppress, { capture: true, passive: false });
-        window.addEventListener("touchend", suppress, { capture: true, passive: false });
-        window.addEventListener("click", suppress, true);
-        window.addEventListener("contextmenu", suppress, true);
-        window.addEventListener("scroll", scheduleOutline, true);
-        window.addEventListener("resize", scheduleOutline);
-        window.visualViewport?.addEventListener("resize", scheduleOutline);
-        window.visualViewport?.addEventListener("scroll", scheduleOutline);
+        let listenersAttached = false;
+        const passiveTouchOptions = { capture: true, passive: false };
+
+        function attachListeners() {
+            if (listenersAttached) return;
+            listenersAttached = true;
+            window.addEventListener("pointerdown", beginPick, true);
+            window.addEventListener("pointerup", pick, true);
+            window.addEventListener("pointercancel", cancelPick, true);
+            window.addEventListener("touchstart", suppress, passiveTouchOptions);
+            window.addEventListener("touchend", suppress, passiveTouchOptions);
+            window.addEventListener("click", suppress, true);
+            window.addEventListener("contextmenu", suppress, true);
+            window.addEventListener("scroll", scheduleOutline, true);
+            window.addEventListener("resize", scheduleOutline);
+            window.visualViewport?.addEventListener("resize", scheduleOutline);
+            window.visualViewport?.addEventListener("scroll", scheduleOutline);
+        }
+
+        function detachListeners() {
+            if (!listenersAttached) return;
+            listenersAttached = false;
+            window.removeEventListener("pointerdown", beginPick, true);
+            window.removeEventListener("pointerup", pick, true);
+            window.removeEventListener("pointercancel", cancelPick, true);
+            window.removeEventListener("touchstart", suppress, passiveTouchOptions);
+            window.removeEventListener("touchend", suppress, passiveTouchOptions);
+            window.removeEventListener("click", suppress, true);
+            window.removeEventListener("contextmenu", suppress, true);
+            window.removeEventListener("scroll", scheduleOutline, true);
+            window.removeEventListener("resize", scheduleOutline);
+            window.visualViewport?.removeEventListener("resize", scheduleOutline);
+            window.visualViewport?.removeEventListener("scroll", scheduleOutline);
+        }
 
         globalThis.paneInspector = {
             start(input) {
                 if (host !== input.host || !document.documentElement) return false;
                 if (token) this.stop({ token });
                 attachSheets();
+                attachListeners();
                 token = input.token;
                 picker.replaceSync(frameShield);
                 outline = document.createElement("div");
@@ -207,6 +231,7 @@ enum PageInspectorScript {
                 token = selected = selector = press = null;
                 ancestors = [];
                 highlighting = false;
+                detachListeners();
                 resize.disconnect();
                 outline?.remove();
                 outline = null;

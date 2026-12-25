@@ -231,6 +231,10 @@ final class DownloadManager: NSObject {
         restoreSessionTasks()
     }
 
+    func hasActiveWebKitDownload(for webView: WKWebView) -> Bool {
+        webKitItems.values.contains { $0.webView === webView }
+    }
+
     private static func cleanupOrphanedTempFiles(in roots: [URL]) {
         Task.detached(priority: .utility) {
             removeOrphanedTempFilesSync(in: roots)
