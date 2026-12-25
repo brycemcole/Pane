@@ -13,6 +13,7 @@ nonisolated enum NetShield {
     private static let countKey = "netShieldCount"
     private static let identifiersByProfileKey = "pane.netShieldIdentifiersByProfile"
     private static let identifiersLock = NSLock()
+    @MainActor private static var cachedListsByPrefix: [String: [WKContentRuleList]] = [:]
 
     static let bundled = [
         "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com", "googletagmanager.com",
@@ -120,13 +121,21 @@ nonisolated enum NetShield {
         let excluded = excludingHosts.map { $0.lowercased() }.sorted()
         let stamp = Int(lastUpdated?.timeIntervalSince1970 ?? 0)
         let prefix = "pane-netshield-r\(revision)-\(stamp)-\(domains.count)-\(exceptionHash(excluded))"
+        let cached: [WKContentRuleList]? = await MainActor.run { cachedListsByPrefix[prefix] }
+        let identifiers = stride(from: 0, to: domains.count, by: rulesPerList).enumerated().map { index, _ in "\(prefix)-\(index)" }
+        if let cached, cached.count == identifiers.count {
+            identifiersLock.withLock {
+                var activeMap = UserDefaults.standard.dictionary(forKey: identifiersByProfileKey) as? [String: [String]] ?? [:]
+                activeMap[profileKey] = identifiers
+                UserDefaults.standard.set(activeMap, forKey: identifiersByProfileKey)
+            }
+            return cached
+        }
         let maybeStore = await MainActor.run { WKContentRuleListStore.default() }
         guard let store = maybeStore else { return [] }
         var result: [WKContentRuleList] = []
-        var identifiers: [String] = []
         for (index, start) in stride(from: 0, to: domains.count, by: rulesPerList).enumerated() {
-            let identifier = "\(prefix)-\(index)"
-            identifiers.append(identifier)
+            let identifier = identifiers[index]
             if let existing = try? await store.contentRuleList(forIdentifier: identifier) {
                 result.append(existing)
                 continue
@@ -138,11 +147,15 @@ nonisolated enum NetShield {
             else { continue }
             result.append(compiled)
         }
-        identifiersLock.lock()
-        var activeMap = UserDefaults.standard.dictionary(forKey: identifiersByProfileKey) as? [String: [String]] ?? [:]
-        activeMap[profileKey] = identifiers
-        UserDefaults.standard.set(activeMap, forKey: identifiersByProfileKey)
-        identifiersLock.unlock()
+        if result.count == identifiers.count {
+            let ready = result
+            await MainActor.run { cachedListsByPrefix[prefix] = ready }
+        }
+        identifiersLock.withLock {
+            var activeMap = UserDefaults.standard.dictionary(forKey: identifiersByProfileKey) as? [String: [String]] ?? [:]
+            activeMap[profileKey] = identifiers
+            UserDefaults.standard.set(activeMap, forKey: identifiersByProfileKey)
+        }
         return result
     }
 

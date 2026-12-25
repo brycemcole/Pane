@@ -1877,10 +1877,17 @@ struct WebViewContainer: UIViewRepresentable {
             if webView !== view {
                 if webView?.superview === self { webView?.removeFromSuperview() }
                 webView = view
+                view.isHidden = false
+                view.alpha = 1
                 view.transform = .identity
                 if !bounds.isEmpty { view.frame = bounds }
                 addSubview(view)
                 setNeedsLayout()
+                if !bounds.isEmpty {
+                    layoutWebView()
+                    view.layoutIfNeeded()
+                }
+                return
             }
             layoutWebView()
         }
@@ -2054,6 +2061,7 @@ struct WebViewContainer: UIViewRepresentable {
 }
 
 private struct ActivePageView: View {
+    @Environment(BrowserStore.self) private var store
     let tab: BrowserTab?
     let insets: EdgeInsets
     let swipeEnabled: Bool
@@ -2068,10 +2076,20 @@ private struct ActivePageView: View {
         ZStack {
             if let tab {
                 ZStack {
-                    WebViewContainer(tab: tab, insets: insets, swipeEnabled: swipeEnabled, onScroll: onScroll) {
-                        onReturnToOpener(tab)
+                    if !tab.needsRestore {
+                        WebViewContainer(tab: tab, insets: insets, swipeEnabled: swipeEnabled, onScroll: onScroll) {
+                            onReturnToOpener(tab)
+                        }
+                        .allowsHitTesting(tab.url != nil && tab.loadError == nil)
+                    } else {
+                        Color(.systemBackground)
                     }
-                    .allowsHitTesting(tab.url != nil && tab.loadError == nil)
+                    if tab.url != nil, tab.loadError == nil, !tab.hasCommittedPage,
+                       let preview = tab.snapshot ?? TabPreviewCache.image(for: tab.previewID) {
+                        TabSnapshot(image: preview)
+                            .allowsHitTesting(false)
+                            .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.15))))
+                    }
                     if tab.url == nil {
                         StartPage(open: onOpenURL)
                             .safeAreaPadding(insets)
@@ -2086,6 +2104,11 @@ private struct ActivePageView: View {
                     }
                 }
                 .id(tab.id)
+                .task(id: tab.id) {
+                    if tab.url != nil && !tab.hasCommittedPage {
+                        store.loadPreviewIfNeeded(for: tab)
+                    }
+                }
                 .transition(
                     useSlideTransition
                         ? (reduceMotion

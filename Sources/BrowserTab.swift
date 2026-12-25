@@ -154,9 +154,12 @@ final class BrowserTab: NSObject, Identifiable {
     var isPrivate: Bool { !configuration.websiteDataStore.isPersistent }
 
     @ObservationIgnored var pendingState: Data?
-    @ObservationIgnored private var needsRestore = false
+    private(set) var needsRestore = false
+    @ObservationIgnored private var restoreWatchdogTask: Task<Void, Never>?
 
     func prepareRestore(url: URL, title: String, state: Data?) {
+        restoreWatchdogTask?.cancel()
+        restoreWatchdogTask = nil
         self.url = url
         self.title = title
         pendingState = state
@@ -167,13 +170,51 @@ final class BrowserTab: NSObject, Identifiable {
 
     func restoreIfNeeded() {
         guard needsRestore else { return }
-        needsRestore = false
-        if let state = pendingState {
-            webView.interactionState = state
-            pendingState = nil
-            interactionStateDirty = false
-            if webView.url == nil, let url { load(url) }
+        let state = pendingState
+        pendingState = nil
+        interactionStateDirty = false
+        let view = webView
+        if let state {
+            view.interactionState = state
+            if view.url == nil, let url {
+                needsRestore = false
+                load(url)
+                return
+            }
+            needsRestore = false
+            scheduleRestoreWatchdog(for: view)
         } else if let url {
+            needsRestore = false
+            load(url)
+        } else {
+            needsRestore = false
+        }
+    }
+
+    private func scheduleRestoreWatchdog(for view: WKWebView) {
+        restoreWatchdogTask?.cancel()
+        restoreWatchdogTask = Task { [weak self, weak view] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self, let view,
+                  self.loadedWebView === view,
+                  !self.needsRestore,
+                  !self.hasCommittedPage,
+                  self.loadError == nil,
+                  !view.isLoading else { return }
+            if view.url != nil {
+                view.reload()
+            } else if let url = self.url {
+                self.load(url)
+            }
+        }
+    }
+
+    func ensureLoadedAfterForeground() {
+        guard !needsRestore, let url, loadError == nil,
+              let view = loadedWebView, !hasCommittedPage, !view.isLoading else { return }
+        if view.url != nil {
+            view.reload()
+        } else {
             load(url)
         }
     }
@@ -187,6 +228,7 @@ final class BrowserTab: NSObject, Identifiable {
     var sessionState: Data? {
         if needsRestore { return pendingState }
         guard let view = loadedWebView else { return cachedInteractionState }
+        guard hasCommittedPage || view.url != nil else { return cachedInteractionState }
         if !interactionStateDirty, let cachedInteractionState { return cachedInteractionState }
         let state = view.interactionState as? Data
         cachedInteractionState = state
@@ -229,6 +271,8 @@ final class BrowserTab: NSObject, Identifiable {
         progress = 0
         snapshotTask?.cancel()
         snapshotTask = nil
+        restoreWatchdogTask?.cancel()
+        restoreWatchdogTask = nil
         cancelPendingTouchSnapshot()
         lastTouch = nil
         touchRect = nil
@@ -271,6 +315,8 @@ final class BrowserTab: NSObject, Identifiable {
 
     func load(_ request: URLRequest) {
         guard let url = request.url else { return }
+        restoreWatchdogTask?.cancel()
+        restoreWatchdogTask = nil
         needsRestore = false
         pendingState = nil
         if let prev = securityScopedURL, prev != url {
@@ -809,6 +855,8 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        restoreWatchdogTask?.cancel()
+        restoreWatchdogTask = nil
         hasCommittedPage = true
         hasAppliedElementRules = false
         interactionStateDirty = true
