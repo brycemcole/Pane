@@ -91,9 +91,10 @@ enum FeedStorage {
 @MainActor
 enum FeedCache {
     static let readerVersion = 7
-    private static let freshDuration: TimeInterval = 900
-    private static let emptyFreshDuration: TimeInterval = 300
-    private static let failureCooldown: TimeInterval = 300
+    private static let supportedReaderVersions: Set<Int> = [7, 8]
+    private static let freshDuration: TimeInterval = 3600
+    private static let emptyFreshDuration: TimeInterval = 900
+    private static let failureCooldown: TimeInterval = 900
 
     struct RefreshResult {
         let items: [FeedItem]
@@ -113,6 +114,8 @@ enum FeedCache {
     private static var snapshots: [String: FeedSnapshot?] = [:]
     private static var failures: [String: FailureRecord] = [:]
     private static var inFlight: [String: ActiveRefresh] = [:]
+    private static var unavailableLanguages: Set<String> = []
+    private static var skippedTitles: Set<String> = []
     private static let thumbnails: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 80
@@ -123,7 +126,30 @@ enum FeedCache {
     static func clearMemory() {
         snapshots.removeAll()
         failures.removeAll()
+        unavailableLanguages.removeAll()
+        skippedTitles.removeAll()
         thumbnails.removeAllObjects()
+    }
+
+    static func isLanguageUnavailable(_ code: String) -> Bool {
+        unavailableLanguages.contains(code)
+    }
+
+    static func markLanguageUnavailable(_ code: String) {
+        unavailableLanguages.insert(code)
+    }
+
+    static func isTitleSkipped(_ title: String) -> Bool {
+        skippedTitles.contains(title)
+    }
+
+    static func markTitleSkipped(_ title: String) {
+        skippedTitles.insert(title)
+    }
+
+    static func resetTranslationSkips() {
+        unavailableLanguages.removeAll()
+        skippedTitles.removeAll()
     }
 
     static func cachedThumbnail(for path: String) -> UIImage? {
@@ -165,12 +191,13 @@ enum FeedCache {
             snapshots[key] = decoded
             stored = decoded
         }
-        guard let stored, stored.source == source, stored.readerVersion == readerVersion else { return nil }
+        guard let stored, stored.source == source else { return nil }
         return stored
     }
 
     fileprivate static func isFresh(_ snapshot: FeedSnapshot, mode: FeedMode, model: String?) -> Bool {
-        guard snapshot.mode == mode, snapshot.model == model else { return false }
+        guard let version = snapshot.readerVersion, supportedReaderVersions.contains(version),
+              snapshot.mode == mode, snapshot.model == model else { return false }
         let maxAge = snapshot.items.isEmpty ? emptyFreshDuration : freshDuration
         return Date.now.timeIntervalSince(snapshot.date) < maxAge
     }
@@ -210,7 +237,9 @@ enum FeedCache {
             inFlight.removeValue(forKey: folderKey)
         }
 
-        if !force, let existing {
+        if force {
+            resetTranslationSkips()
+        } else if let existing {
             if isFresh(existing, mode: mode, model: selectionModel) {
                 return RefreshResult(items: existing.items, notice: existing.notice)
             }
@@ -400,12 +429,14 @@ private enum FeedEnglish {
 
     static func language(_ title: String) -> String? {
         if title.range(of: #"[\p{Hiragana}\p{Katakana}]"#, options: .regularExpression) != nil { return "ja" }
+        if title.range(of: #"[\p{Hangul}]"#, options: .regularExpression) != nil { return "ko" }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(title)
         guard let language = recognizer.dominantLanguage, language != .english,
               language != .undetermined else { return nil }
-        if title.allSatisfy(\.isASCII), recognizer.languageHypotheses(withMaximum: 1)[language, default: 0] < 0.8 {
-            return nil
+        if title.allSatisfy(\.isASCII) {
+            let confidence = recognizer.languageHypotheses(withMaximum: 1)[language, default: 0]
+            guard confidence >= 0.92, title.contains(" ") else { return nil }
         }
         return language.rawValue
     }
@@ -414,30 +445,65 @@ private enum FeedEnglish {
 private struct FeedTranslation: View {
     let groups: [String: [String]]
     @Binding var translations: [String: String]
-    @State private var completed: Set<String> = []
+    @State private var installedSource: String?
+    @State private var checked: Set<String> = []
     @Environment(BrowserStore.self) private var store
 
     var body: some View {
-        if let source = groups.keys.sorted().first(where: { !completed.contains($0) }) {
-            Color.clear
-                .translationTask(source: Locale.Language(identifier: source), target: Locale.Language(identifier: "en")) { session in
-                    let requests = groups[source, default: []].map { TranslationSession.Request(sourceText: $0) }
-                    do {
-                        for try await response in session.translate(batch: requests) {
-                            try Task.checkCancellation()
-                            let text = response.targetText
-                            guard !text.isEmpty, text.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) == nil,
-                                  FeedEnglish.language(text) != source else { continue }
-                            translations[response.sourceText] = text
-                            store.translationCache["feed-en\n" + response.sourceText] = text
-                        }
-                    } catch {
-                        if !Task.isCancelled { store.showToast("Couldn’t translate this feed. Refresh to retry.") }
-                    }
-                    if !Task.isCancelled { completed.insert(source) }
-                }
-                .id(source)
+        let candidate = groups.keys.sorted().first {
+            !checked.contains($0) && !FeedCache.isLanguageUnavailable($0)
         }
+        Color.clear
+            .task(id: candidate) {
+                guard let source = candidate else {
+                    installedSource = nil
+                    return
+                }
+                let status = await LanguageAvailability().status(
+                    from: Locale.Language(identifier: source),
+                    to: Locale.Language(identifier: "en")
+                )
+                guard !Task.isCancelled else { return }
+                if status == .installed {
+                    installedSource = source
+                } else {
+                    FeedCache.markLanguageUnavailable(source)
+                    checked.insert(source)
+                    if installedSource == source { installedSource = nil }
+                }
+            }
+            .background {
+                if let source = installedSource, let titles = groups[source], !titles.isEmpty {
+                    Color.clear
+                        .translationTask(source: Locale.Language(identifier: source), target: Locale.Language(identifier: "en")) { session in
+                            let requests = titles.map { TranslationSession.Request(sourceText: $0) }
+                            do {
+                                for try await response in session.translate(batch: requests) {
+                                    try Task.checkCancellation()
+                                    let text = response.targetText
+                                    guard !text.isEmpty,
+                                          text != response.sourceText,
+                                          text.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) == nil,
+                                          FeedEnglish.language(text) != source else {
+                                        FeedCache.markTitleSkipped(response.sourceText)
+                                        continue
+                                    }
+                                    translations[response.sourceText] = text
+                                    store.translationCache["feed-en\n" + response.sourceText] = text
+                                }
+                            } catch {
+                                if !Task.isCancelled {
+                                    for title in titles { FeedCache.markTitleSkipped(title) }
+                                }
+                            }
+                            if !Task.isCancelled {
+                                checked.insert(source)
+                                if installedSource == source { installedSource = nil }
+                            }
+                        }
+                        .id(source)
+                }
+            }
     }
 }
 
@@ -481,7 +547,10 @@ struct FavoriteFeed: View {
     private func pending(for items: [FeedItem]) -> [String: [String]] {
         var groups: [String: [String]] = [:]
         for title in Set([bookmark.displayName] + items.map(\.title)) {
-            if knownEnglish(title) == nil, let language = FeedEnglish.language(title) {
+            if knownEnglish(title) == nil,
+               !FeedCache.isTitleSkipped(title),
+               let language = FeedEnglish.language(title),
+               !FeedCache.isLanguageUnavailable(language) {
                 groups[language, default: []].append(title)
             }
         }
